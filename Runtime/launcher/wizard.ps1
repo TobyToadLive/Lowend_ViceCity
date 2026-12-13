@@ -1123,6 +1123,8 @@ function Do-HomePlay {
     if (-not $p) { Show-Message 'Make a profile first: gear > Profile Editor.'; return }
     $script:profile = $p
     Start-Console ("-NoProfile -ExecutionPolicy Bypass -File `"$playScript`" -Profile `"$($p.name)`"")
+    # The launcher closes once the game is starting and stays closed until the user opens ViceCity.exe again (nothing reopens it).
+    if (-not $SelfTest) { $form.Close() }
 }
 function Do-PageFile { Start-Console ("-NoProfile -ExecutionPolicy Bypass -Command `"& '$pageFileScript'; Read-Host 'Finished. RESTART the PC before you start the game. Press Enter to close this window'`"") }
 function Do-Build {
@@ -1437,6 +1439,7 @@ if ($SelfTest) {
             Show-Page 0
         } else { 'PASS  (no Icons\Game Cover.png or .jpeg on this PC: the cover-art checks are skipped, the Home screen is plain dark)' }
         Do-HomePlay
+        Check 'Play starts the game and the launcher window closes itself (not in this test: the form stays)' ((Get-Command Do-HomePlay).ScriptBlock.ToString() -match 'Close\(\)')
         Check 'Play runs play.ps1 for the picked profile' ($script:lastConsole -match 'play\.ps1' -and $script:lastConsole -match 'selftest profile')
         Check 'Main screen: the step buttons are gone' (-not $btnNext.Visible -and -not $btnBack.Visible)
         Check 'Gear button is a single symbol, right beside Play' ($btnGear.Text.Length -eq 1 -and $btnGear.Top -gt 300)

@@ -3,7 +3,7 @@
 // is already built, so it installs no build tools: it makes the folders, saves the game folder, fetches the Agility SDK and reports what
 // is still missing), and opens ViceCity.exe (the wizard). It never touches the game files.
 //   ViceCity-Setup.exe                     a small window: folder, Install
-//   ViceCity-Setup.exe /silent /dir <path> [/nolaunch]     no window (for tests and scripted installs)
+//   ViceCity-Setup.exe /silent /dir <path> [/nolaunch] [/startmenu] [/desktop]     no window (for tests and scripted installs); the shortcuts are made only when asked for
 // If the folder needs administrator rights (Program Files) the installer asks for them once and starts itself again.
 using System;
 using System.Collections.Generic;
@@ -23,23 +23,26 @@ static class Setup
     [STAThread]
     static int Main(string[] args)
     {
-        bool silent = false, noLaunch = false;
+        bool silent = false, noLaunch = false, startMenu = false, desktop = false, haveDir = false;
         string dir = DefaultDir;
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i].ToLowerInvariant();
-            if (a == "/silent" || a == "-silent") silent = true;
+            if (a == "/startmenu" || a == "-startmenu") startMenu = true;
+            else if (a == "/desktop" || a == "-desktop") desktop = true;
+            else if (a == "/silent" || a == "-silent") silent = true;
             else if (a == "/nolaunch" || a == "-nolaunch") noLaunch = true;
-            else if ((a == "/dir" || a == "-dir") && i + 1 < args.Length) dir = args[++i];
+            else if ((a == "/dir" || a == "-dir") && i + 1 < args.Length) { dir = args[++i]; haveDir = true; }
         }
         if (silent)
         {
             // (a folder that needs administrator rights: ask once and start again; the elevated copy does the install)
             if (!CanWrite(dir) && !IsAdmin()) return Elevate(args) ? 0 : 2;
-            return Install(dir, noLaunch, Console_Log) ? 0 : 1;
+            return Install(dir, noLaunch, Console_Log, startMenu, desktop) ? 0 : 1;
         }
         Application.EnableVisualStyles();
-        Application.Run(new Window(dir));
+        // (first start: both shortcuts are offered ticked; after the administrator restart the choices made are kept)
+        Application.Run(new Window(dir, haveDir ? startMenu : true, haveDir ? desktop : true));
         return 0;
     }
 
@@ -83,7 +86,44 @@ static class Setup
         catch { return false; }
     }
 
-    public static bool Install(string dir, bool noLaunch, Action<string> log)
+    /// A shortcut (.lnk) to the launcher, made through Windows' own scripting host.
+    static void MakeShortcut(string lnk, string target, string workDir, string description)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(lnk));
+        Type t = Type.GetTypeFromProgID("WScript.Shell");
+        object sh = Activator.CreateInstance(t);
+        object s = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+        Type st = s.GetType();
+        st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, s, new object[] { target });
+        st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, s, new object[] { workDir });
+        st.InvokeMember("Description", BindingFlags.SetProperty, null, s, new object[] { description });
+        st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, s, new object[] { target + ",0" });
+        st.InvokeMember("Save", BindingFlags.InvokeMethod, null, s, null);
+    }
+
+    /// The Start menu entry (for everyone when this runs as administrator, else for this user) and the desktop one.
+    static void MakeShortcuts(string exe, string dir, bool startMenu, bool desktop, Action<string> log)
+    {
+        try
+        {
+            if (startMenu)
+            {
+                string programs = Environment.GetFolderPath(IsAdmin() ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
+                string lnk = Path.Combine(programs, "ViceCity.lnk");
+                MakeShortcut(lnk, exe, dir, "ViceCity launcher");
+                log("Added ViceCity to the Start menu.");
+            }
+            if (desktop)
+            {
+                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "ViceCity.lnk");
+                MakeShortcut(lnk, exe, dir, "ViceCity launcher");
+                log("Added a ViceCity shortcut to the desktop.");
+            }
+        }
+        catch (Exception ex) { log("The shortcut could not be made: " + ex.Message); }
+    }
+
+    public static bool Install(string dir, bool noLaunch, Action<string> log, bool startMenu = false, bool desktop = false)
     {
         try
         {
@@ -140,6 +180,7 @@ static class Setup
                 catch { }
             }
             string exe = Path.Combine(dir, "ViceCity.exe");
+            if ((startMenu || desktop) && File.Exists(exe)) MakeShortcuts(exe, dir, startMenu, desktop, log);
             log("Done. Next: put your own copy of the game in the Game folder (the wizard asks), then press Play.");
             if (!noLaunch && File.Exists(exe)) Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = dir, UseShellExecute = true });
             return true;
@@ -156,8 +197,9 @@ class Window : Form
 {
     TextBox dirBox, logBox;
     Button go, browse;
+    CheckBox startBox, deskBox;
 
-    public Window(string dir)
+    public Window(string dir, bool startMenu, bool desktop)
     {
         Text = "ViceCity Setup";
         Size = new Size(720, 480);
@@ -172,8 +214,10 @@ class Window : Form
         Label where = new Label { Text = "Install into:", Location = new Point(22, 108), AutoSize = true };
         dirBox = new TextBox { Text = dir, Location = new Point(22, 132), Size = new Size(560, 28), BackColor = Color.FromArgb(30, 30, 30), ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
         browse = new Button { Text = "Browse...", Location = new Point(592, 130), Size = new Size(90, 30), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(30, 30, 30) };
-        go = new Button { Text = "Install", Location = new Point(22, 176), Size = new Size(140, 38), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(252, 175, 23), ForeColor = Color.FromArgb(12, 12, 12), Font = new Font("Segoe UI Semibold", 11f) };
-        logBox = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(22, 230), Size = new Size(660, 190), BackColor = Color.FromArgb(20, 20, 20), ForeColor = Color.FromArgb(200, 200, 200), BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9f) };
+        startBox = new CheckBox { Text = "Add ViceCity to the Start menu", Checked = startMenu, Location = new Point(22, 170), AutoSize = true };
+        deskBox = new CheckBox { Text = "Add a ViceCity shortcut to the desktop", Checked = desktop, Location = new Point(22, 196), AutoSize = true };
+        go = new Button { Text = "Install", Location = new Point(22, 232), Size = new Size(140, 38), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(252, 175, 23), ForeColor = Color.FromArgb(12, 12, 12), Font = new Font("Segoe UI Semibold", 11f) };
+        logBox = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(22, 286), Size = new Size(660, 140), BackColor = Color.FromArgb(20, 20, 20), ForeColor = Color.FromArgb(200, 200, 200), BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9f) };
         browse.Click += delegate
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
@@ -183,7 +227,7 @@ class Window : Form
             }
         };
         go.Click += delegate { Run(); };
-        Controls.AddRange(new Control[] { title, what, where, dirBox, browse, go, logBox });
+        Controls.AddRange(new Control[] { title, what, where, dirBox, browse, startBox, deskBox, go, logBox });
     }
 
     void Log(string s)
@@ -201,18 +245,22 @@ class Window : Form
         if (!Setup.CanWrite(dir) && !Setup.IsAdmin())
         {
             Log("This folder needs administrator rights: asking once ...");
-            if (Setup.Elevate(new string[] { "/dir", dir })) { Close(); return; }
+            System.Collections.Generic.List<string> keep = new System.Collections.Generic.List<string> { "/dir", dir };
+            if (startBox.Checked) keep.Add("/startmenu");
+            if (deskBox.Checked) keep.Add("/desktop");
+            if (Setup.Elevate(keep.ToArray())) { Close(); return; }
             Log("Administrator rights were not given. Choose a folder you own, or try again.");
             return;
         }
-        go.Enabled = false; browse.Enabled = false; dirBox.Enabled = false;
+        go.Enabled = false; browse.Enabled = false; dirBox.Enabled = false; startBox.Enabled = false; deskBox.Enabled = false;
+        bool wantStart = startBox.Checked, wantDesk = deskBox.Checked;
         System.Threading.ThreadPool.QueueUserWorkItem(delegate
         {
-            bool ok = Setup.Install(dir, false, Log);
+            bool ok = Setup.Install(dir, false, Log, wantStart, wantDesk);
             BeginInvoke(new Action(delegate
             {
                 if (ok) { Log("Finished."); done = true; go.Text = "Close"; go.Enabled = true; }
-                else { go.Enabled = true; browse.Enabled = true; dirBox.Enabled = true; }
+                else { go.Enabled = true; browse.Enabled = true; dirBox.Enabled = true; startBox.Enabled = true; deskBox.Enabled = true; }
             }));
         });
     }

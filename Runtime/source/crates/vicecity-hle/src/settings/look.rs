@@ -2710,6 +2710,22 @@ mod tests {
     }
 
     /// A picture of the look in `VICECITY_MENU_SHOT` (a .ppm file).
+    /// How long one repaint of the screen takes: `cargo test -p vicecity-hle --release paint_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn paint_cost() {
+        let _only = PAINTING.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, size) in [("1920x1080", (1920, 1080)), ("2560x1440", (2560, 1440))] {
+            let v = sample(false);
+            let _ = paint(&v, size.0, size.1);
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = paint(&v, size.0, size.1).unwrap();
+            }
+            println!("paint {name}: {:.1} ms each", t0.elapsed().as_secs_f64() * 1000.0 / 5.0);
+        }
+    }
+
     /// Pictures of the Controls tab: `VICECITY_MENU_SHOT=<base> cargo test -p vicecity-hle controls_picture -- --ignored` writes <base>_kbd.ppm and <base>_pad.ppm.
     #[test]
     #[ignore = "writes pictures"]
