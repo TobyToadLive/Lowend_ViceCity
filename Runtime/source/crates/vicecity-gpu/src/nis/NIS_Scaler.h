@@ -256,7 +256,12 @@ NVF getY(NVF3 rgba)
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-    return sqrt(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z) * kHDRCompressionFactor;
+    NVF y = NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
+#if NIS_HLSL
+    return isfinite(y) ? sqrt(max(y, NVF(0.0f))) * kHDRCompressionFactor : NVF(0.0f);
+#else
+    return sqrt(max(y, NVF(0.0f))) * kHDRCompressionFactor;
+#endif
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
 #endif
@@ -793,6 +798,7 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
             NVF y = getY(NVF3(op.x, op.y, op.z));
 #endif
+            const NVF4 orig = op;
 
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
             const NVF kEps = 1e-4f;
@@ -807,6 +813,14 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
             op.x += corr;
             op.y += corr;
             op.z += corr;
+#endif
+#if NIS_HLSL
+            if (!all(isfinite(op.xyz)))
+            {
+                op.x = isfinite(orig.x) ? orig.x : 0.0f;
+                op.y = isfinite(orig.y) ? orig.y : 0.0f;
+                op.z = isfinite(orig.z) ? orig.z : 0.0f;
+            }
 #endif
             NVTEX_STORE(out_texture, dstCoord, NVCLAMP(op));
         }
@@ -999,6 +1013,7 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
 #else
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
 #endif
+            const NVF4 orig = op;
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
             const NVF kEps = 1e-4f * kHDRCompressionFactor * kHDRCompressionFactor;
             NVF newY = p[2][2] + usmY;
@@ -1012,6 +1027,14 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             op.x += usmY;
             op.y += usmY;
             op.z += usmY;
+#endif
+#if NIS_HLSL
+            if (!all(isfinite(op.xyz)))
+            {
+                op.x = isfinite(orig.x) ? orig.x : 0.0f;
+                op.y = isfinite(orig.y) ? orig.y : 0.0f;
+                op.z = isfinite(orig.z) ? orig.z : 0.0f;
+            }
 #endif
             NVTEX_STORE(out_texture, dstCoord, NVCLAMP(op));
         }

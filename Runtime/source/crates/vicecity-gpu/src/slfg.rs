@@ -477,6 +477,12 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     })
 }
 
+/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
+/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -486,6 +492,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -980,6 +996,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     };
     PRESENTS.fetch_add(1, Relaxed);
+    crate::dlssfg::begin_streamline_present();
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -1004,6 +1021,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
+        // The tags name copies that a title compute list may have
+        // written; Streamline's present is not ordered by title waits.
+        if !crate::dlssfg::single_input_copy()
+            && let Some(host) = crate::host::host()
+        {
+            host.order_frame_generation();
+        }
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1055,6 +1079,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -1089,14 +1114,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let keep_limit = kept_limit(buffers());
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            crate::host::retire(old);
         }
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight.
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1117,7 +1150,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             .dlssg_get_state
             .map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 {
+        let native_most = if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
             s.num_frames_to_generate_max.clamp(1, 5)
         } else {
             1
@@ -1250,7 +1283,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
@@ -1374,5 +1407,26 @@ mod tests {
         let sl_variant = Path::new(r"c:/vicecity/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "sl.dlss_g: DLSS Frame Generation present failed"
+        ));
     }
 }

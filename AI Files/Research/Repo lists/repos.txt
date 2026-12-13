@@ -1,5 +1,4 @@
 ﻿date	name	group	url	commit	why
-2026-12-11 18:32	larpcity-upstream	1 LarpCity (the base)	https://git.larpcity.xyz/larpcity/larp.git	12419e1	Upstream LarpCity runtime (our base): rc.4 changes, F10 menu, CFG-simplify shader pass, redundant list-clear skipping, GPU_UPLOAD staging, duplicate pipeline compile removal
 2026-12-11 18:32	vkd3d-proton	4 Graphics references	https://github.com/HansKristian-Work/vkd3d-proton.git	91320c7	D3D12 on Vulkan: how a mature D3D12 translator batches submissions, handles barriers/descriptors, caches pipelines (libs/vkd3d)
 2026-12-11 18:32	xenia-canary	4 Graphics references	https://github.com/xenia-canary/xenia-canary.git	47c5fe5	Xbox 360 emulator: console GPU command processor, shader translation and shader/pipeline caching, memory model (closest relative of this project)
 2026-12-11 18:32	D3D12MemoryAllocator	4 Graphics references	https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator.git	effc7ad	The allocator our d3d12ma/shim.cpp is built on: pools, budgets, defragmentation, residency
@@ -12,3 +11,7 @@
 2026-12-11 21:19	dxvk	4 Graphics references	https://github.com/doitsujin/dxvk.git	167f9de	D3D9/10/11 on Vulkan: shader translation, pipeline state cache, async compile, frame pacing
 2026-12-11 22:20	JustCity	2 Xbox Series ports (same idea as ours)	https://github.com/JustNowaa/JustCity	448a2a8	Potato detail preset and larp stage-2 texture streaming: ideas for our Low preset (4 GB cards)
 2026-12-11 22:37	victory-rx580	2 Xbox Series ports (same idea as ours)	https://github.com/bymsec/victory-rx580	533901a	Mesh-shader emulation for cards without hardware mesh shaders (RX 580 Polaris, Pascal): compute/vertex mesh emulation
+2026-12-13 06:14	amer	2 Xbox Series ports (same idea as ours)	https://github.com/MorizBrasco/amer	7cf3fd4	the user's PC runs this fork (AMER v5.2.4): copy everything good into ViceCity
+2026-12-13 06:14	vodka-runtime	2 Xbox Series ports (same idea as ours)	https://github.com/skuza-oss/vodka	ad61e45	the real VODKA runtime fork (AMER ports from it): memory/streaming/pacing, Zero-GS TOPO, deferred command lists
+2026-12-13 06:15	larp-fox	2 Xbox Series ports (same idea as ours)	https://github.com/flirsys/larp-fox	70fbe6f	hand-written shader replacements (AMER credits them)
+2026-12-13 06:15	larpcity-upstream	1 LarpCity (the base)	https://git.larpcity.xyz/larpcity/larp.git	0e8a70c	Upstream LarpCity runtime (our base): rc.4 changes, F10 menu, CFG-simplify shader pass, redundant list-clear skipping, GPU_UPLOAD staging, duplicate pipeline compile removal

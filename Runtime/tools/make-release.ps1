@@ -83,7 +83,7 @@ function Run-Tests {
     $groups = @($o | Select-String 'test result: ok').Count
     if ($code -ne 0) { $o | Select-String 'FAILED|panicked|^error' | Select-Object -First 8 | ForEach-Object { $_.Line }; throw 'cargo test failed' }
     "  cargo test --workspace: $groups groups ok"
-    foreach ($t in 'test-launcher.ps1', 'check-mds.ps1') {
+    foreach ($t in 'test-launcher.ps1', 'test-tools.ps1', 'check-mds.ps1') {
         $o = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tools $t) 2>&1
         $last = ($o | Select-Object -Last 1)
         if ("$last" -notmatch '^0 failure') { $o | Select-Object -Last 8; throw "$t failed" }
@@ -134,6 +134,8 @@ foreach ($f in 'vicecity.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140
     $p = Join-Path $program "bin\$f"; if (Test-Path $p) { Copy-Item $p (Join-Path $rt 'bin') -Force }
 }
 Copy-Tree (Join-Path $program 'bin\shader-replace') (Join-Path $rt 'bin\shader-replace')
+# the pre-merge runtime for cards without hardware ray tracing (launcher: start-game.ps1 Get-VcRuntimeChoice); kept out of git, shipped here
+if (Test-Path (Join-Path $program 'bin\legacy\vicecity.exe')) { Copy-Tree (Join-Path $program 'bin\legacy') (Join-Path $rt 'bin\legacy'); '  bin\legacy (pre-merge runtime) included' } else { Write-Warning 'no bin\legacy: cards without ray tracing will run the unified runtime, which hangs a GTX 1650' }
 # (the author's own config stays home: setup.ps1 writes a new config\vicecity.ini)
 Copy-Tree (Join-Path $program 'config') (Join-Path $rt 'config') @('vicecity.ini', 'controls.ini', 'settings.ini')
 Copy-Tree (Join-Path $program 'Icons') (Join-Path $rt 'Icons')

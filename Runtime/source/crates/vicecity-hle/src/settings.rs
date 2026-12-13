@@ -240,6 +240,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -332,6 +342,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .find(|c| c.text.eq_ignore_ascii_case(t))
                 .map(|c| c.value),
         },
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -383,9 +394,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => vicecity_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => vicecity_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => vicecity_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
-        Target::TextureDetail => vicecity_gpu::cardmem::ask_texture_drop(value.map(|v| v as u32)),
+        Target::TextureDetail => {
+            vicecity_gpu::cardmem::ask_texture_drop(value.map_or(0, |v| v as u32))
+        }
         Target::NvapiCvv => vicecity_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] = [
                 "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it",
@@ -396,11 +411,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             vicecity_core::i18n::set_language(tag);
         }
-        #[cfg(feature = "hwrt")]
-        Target::HardwareRT => {
-            vicecity_gpu::hwrt::set_hw_rt_enabled(value.is_some_and(|v| v >= 0.5))
-        }
-        #[cfg(not(feature = "hwrt"))]
+        // (Hardware ray tracing is automatic in this runtime: on whenever the card has it; the VICECITY_ALLOW_NO_RT launch switch runs cards without it.)
         Target::HardwareRT => {
             let _ = value;
         }
@@ -453,19 +464,9 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => vicecity_gpu::dlssfg::status(),
         Target::TextureDetail => vicecity_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => vicecity_gpu::nvapi::status(),
-        #[cfg(feature = "hwrt")]
-        Target::HardwareRT => vicecity_gpu::hwrt::is_hw_rt_available()
-            .then(|| {
-                if vicecity_gpu::hwrt::is_hw_rt_enabled() {
-                    "Hardware RT: ON"
-                } else {
-                    "Hardware RT: OFF"
-                }
-                .to_owned()
-            })
-            .unwrap_or_else(|| "Hardware RT: Unavailable".to_owned()),
-        #[cfg(not(feature = "hwrt"))]
-        Target::HardwareRT => "Hardware RT: Unavailable".to_owned(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::HardwareRT => "Hardware RT: automatic (on for cards that have it)".to_owned(),
         Target::Language
         | Target::FirstPerson
         | Target::Field { .. }
@@ -732,7 +733,19 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
+    // A file made by an older program lacks the options a newer one has (crowd and traffic density, ...): add them at their
+    // defaults, with their comments, so the launcher's Advanced page and a reader of the file see them.
+    let added = file.add_missing();
+    if added > 0 {
+        match save(&path, &file.text()) {
+            Ok(()) => tracing::info!("settings: {added} new options added to {}", path.display()),
+            Err(e) => tracing::warn!(
+                "settings: {} not updated with {added} new options ({e})",
+                path.display()
+            ),
+        }
+    }
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -1104,6 +1117,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language
             | Target::HardwareRT => None,
         }
@@ -1155,6 +1170,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language
             | Target::HardwareRT => {}
         }
@@ -1173,16 +1190,35 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let extreme_tune = matches!(
+        std::env::var("VICECITY_EXTREME_TUNE").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
+    let alpha_trans_low = matches!(
+        std::env::var("VICECITY_ALPHA_TRANS_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
+    let vol_raymarch_low = matches!(
+        std::env::var("VICECITY_VOL_RAYMARCH_LOW").as_deref(),
+        Ok("1" | "on" | "true" | "yes")
+    );
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
+        let eff_written = if extreme_tune && o.def.key == "object_detail_distance" {
+            Some(0.60)
+        } else if alpha_trans_low && o.def.key == "alpha_transmission" {
+            Some(0.0)
+        } else {
+            o.written()
+        };
+        if o.def.key == "object_detail_distance" {
+            lod_want(eff_written);
         }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match eff_written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1206,7 +1242,40 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // Read unexposed `+0x5E4` (volumetrics raymarch tier) before any opt-in override.
+    // SAFETY: `block` is `BLOCK_SIZE` (`0x6F8`) bytes valid and readable.
+    let v_5e4_orig = unsafe { (block.add(0x5E4) as *const u32).read_unaligned() };
+    if vol_raymarch_low && (1..=3).contains(&v_5e4_orig) {
+        // Opt-in `VICECITY_VOL_RAYMARCH_LOW=1` (default OFF): lower unexposed `+0x5E4` from Series S
+        // Tier 1 (`step=0.01`) to Tier 0 (`step=0.02`, 2x coarser raymarch while keeping all
+        // volumetric enable flags ON; separate from banned `volumetrics_quality` `+0x4D8`).
+        // SAFETY: `block` is `BLOCK_SIZE` (`0x6F8`) bytes valid and writable.
+        unsafe { (block.add(0x5E4) as *mut u32).write_unaligned(0u32) };
+        tracing::info!(
+            was = v_5e4_orig,
+            now = 0u32,
+            "settings: vol_raymarch_5e4 lowered to 0 (VICECITY_VOL_RAYMARCH_LOW=1)"
+        );
+    }
     if first {
+        // Diagnostic probe of unexposed Series S runtime defaults (`+0x5E4` volumetrics raymarch,
+        // `+0x5BC` tiled atlas, `+0x4B0`) for future zero-visual-loss tuning.
+        // SAFETY: `block` is `BLOCK_SIZE` (`0x6F8`) bytes valid and readable.
+        let (v_5bc, v_4b0) = unsafe {
+            (
+                (block.add(0x5BC) as *const u32).read_unaligned(),
+                (block.add(0x4B0) as *const u32).read_unaligned(),
+            )
+        };
+        tracing::info!(
+            vol_raymarch_5e4 = v_5e4_orig,
+            tiled_atlas_5bc = v_5bc,
+            unexposed_4b0 = v_4b0,
+            extreme_tune,
+            alpha_trans_low,
+            vol_raymarch_low,
+            "settings: unexposed Series S runtime defaults"
+        );
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

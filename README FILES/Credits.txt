@@ -6,6 +6,12 @@ Base
    (this base, Vodka, Victory and the others named below) with the owner's own work. The LarpCity LICENSE
    (Runtime\source\LICENSE, and LICENSE at the root of this repository) and this credit must stay.
 
+Merged into this runtime (13 Dec 2026; all GPL-3.0, their licence files and these credits stay)
+ - AMER (MorizBrasco/amer, v5.2.4): the runtime's graphics, shader, formats, loader, core, pe and pipeline code and its replacement shaders are taken from AMER
+   (renamed to vicecity-*), and the launcher's tools (upscaler downloader with pinned SHA-256, GPU preference, NVIDIA shader heap, temporary 60 Hz, launch
+   environment) follow AmerLauncher. AMER itself builds on the LarpCity runtime and on vodka v0.6.
+ - larp-fox (flirsys/larp-fox, v4.0): crowd and traffic density sliders, weather and season fixes, the culling-chain guard and the opt-in texture mip bias.
+ - vodka (skuza-oss/vodka, v0.7.0): studied for its menu options, ultrawide, first-person FOV and screen-effect switches; parts are ported one by one and marked in the source.
 Ideas and reference code studied (read, and in places ported by hand; each project's own licence applies)
  - JustCity / ReVIctory: texture-streaming limits and the low-detail "Potato" set.
  - VIctory-Hydra: CPU tiers and drive-type ideas of its Auto-Tune.

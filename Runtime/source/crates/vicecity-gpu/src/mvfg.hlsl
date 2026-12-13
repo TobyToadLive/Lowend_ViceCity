@@ -66,7 +66,11 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+// #1423: express A's motion in B's active render-pixel coordinates so comparisons
+// against B's motion remain valid across dynamic resolution changes.
+float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA) * (float2(rsz) / float2(rszA)); }
+// #1423/#3611: active mip dimensions for dynamic-resolution pyramid passes.
+uint2 mip_size(uint2 base, uint l) { return max(uint2(1u, 1u), (base + ((1u << l) - 1u)) >> l); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -164,30 +168,32 @@ void splat(float2 pos, uint key, float4 v)
         return;
     // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
     // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
-    // screen is what was in front.
-    uint key = 1u; // the sky (depth 0) still counts
+    // screen is what was in front. A deterministic 16-bit spatial tie-breaker in the low bits removes PASS 3 write
+    // races (anti-shimmer) with zero extra VRAM.
+    const uint tie = ((uint(o.y) & 0xFFu) << 8) | (uint(o.x) & 0xFFu);
+    uint key = (1u << 16) | tie; // the sky (depth 0) still counts (> 0, strictly below non-sky)
     if (v.z > 0.0)
     {
-        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
-        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
+        const uint q = uint(clamp(int(floor((log2(v.z) + 40.0) * 3.8018)), 0, 254)) + 1u; // 1 / log2(1.2), 1..255
+        const uint slow = uint(255 - min(int(length(v.xy)), 255));
+        key = (q << 24) | (slow << 16) | tie;
     }
     splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
+    const uint2 ssz = mip_size(rsz, level);
+    const uint2 dsz = mip_size(rsz, level + 1u);
     const int2 o = int2(id.xy);
-    if (o.x >= int(dw) || o.y >= int(dh))
+    if (o.x >= int(dsz.x) || o.y >= int(dsz.y))
         return;
     float4 best = float4(0.0, 0.0, 0.0, 0.0);
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        if (q.x >= int(ssz.x) || q.y >= int(ssz.y))
             continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
@@ -201,15 +207,14 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
+    const uint2 fsz = mip_size(rsz, level);
+    const uint2 psz = mip_size(rsz, level + 1u);
     const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
+    if (o.x >= int(fsz.x) || o.y >= int(fsz.y))
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl[level + 1][min(o / 2, int2(psz) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
@@ -227,6 +232,7 @@ float3 pq_decode(float3 e)
     return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
 }
 float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
+float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
 float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
 float3 lp5(Texture2D<float4> s, float2 q)
@@ -270,13 +276,43 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
-    const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
+    const float2 pr0 = (float2(p) + 0.5) / sc;
+    const int2 r = clamp(int2(pr0), int2(0, 0), int2(rsz) - 1);
+    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
     float4 v = lvl[0][r];
+    // Depth-consistent 2x2 tap from lvl[0] eliminates 1.875 px blocky ghost halos
+    // on upscaled render grids without smearing motion vectors across depth edges.
+    if (!hole && v.w > 0.5)
+    {
+        const float2 fpos = pr0 - 0.5;
+        const int2 r0 = int2(floor(fpos));
+        const float2 fr = saturate(fpos - float2(r0));
+        const float zRef = meters(v.z);
+        const float zTol = max(0.15 * zRef, 0.2);
+        float3 vSum = float3(0.0, 0.0, 0.0);
+        float wSum = 0.0;
+        for (int j = 0; j < 4; ++j)
+        {
+            const int2 q = clamp(r0 + int2(j & 1, j >> 1), int2(0, 0), int2(rsz) - 1);
+            if (keys[uint(q.y) * rsz.x + uint(q.x)] == 0u)
+                continue;
+            const float4 vt = lvl[0][q];
+            if (vt.w > 0.5 && abs(meters(vt.z) - zRef) <= zTol)
+            {
+                const float wx = (j & 1) != 0 ? fr.x : (1.0 - fr.x);
+                const float wy = (j >> 1) != 0 ? fr.y : (1.0 - fr.y);
+                const float w = wx * wy;
+                vSum += vt.xyz * w;
+                wSum += w;
+            }
+        }
+        if (wSum > 1e-4)
+            v = float4(vSum / wSum, 1.0);
+    }
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
-    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -355,20 +391,22 @@ bool near_edge(bool inA_, int2 q, float zP)
     bool visA = inA;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
+    float zA = 0.0;
     const bool visB0 = !hole && inB;
     if (visA)
     {
         // is the point hidden in A by something nearer, or did A show something much farther there?
         const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
         mA_land = mA(ra);
-        const float zA = meters(rzA(ra)), zP = meters(v.z);
+        zA = meters(rzA(ra));
+        const float zP = meters(v.z);
         // the far limit grows with the motion: a road rushing at the camera is 2-3 m farther in A than in B
         const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
         visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
         // a car's bumper and the road under it are almost equally far: compare A's own motion there too
         if (visA && visB0)
         {
-            const float lim_m = max(4.0, 0.6 * length(v.xy));
+            const float lim_m = max(2.0, 0.25 * length(v.xy));
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
         }
     }
@@ -385,6 +423,33 @@ bool near_edge(bool inA_, int2 q, float zP)
             visA = false;
         else if (eB && !eA)
             visB = false;
+    }
+    // Photometric moving-shadow rejection: when both samples land on the same flat
+    // surface (road/sand) yet frame A's luma deviates strongly outside frame B's
+    // local 3x3 neighborhood span, a moving shadow has slid across static ground;
+    // smoothly attenuate A toward B instead of 50/50 double-shadow ghosting.
+    if (visA && visB && softA > 0.0 && (flags & F_NOSHADE) == 0u)
+    {
+        const int2 rb = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);
+        const float zB = meters(rzB(rb));
+        if (abs(zA - zB) <= max(0.05 * min(zA, zB), 0.15))
+        {
+            const int2 qb_i = int2(qB);
+            float lmin = luma(cB.rgb);
+            float lmax = lmin;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const float lb = luma(fetch(frameB, qb_i + int2(dx, dy)).rgb);
+                    lmin = min(lmin, lb);
+                    lmax = max(lmax, lb);
+                }
+            const float lA = luma(cA.rgb);
+            const float out_dist = max(lmin - lA, lA - lmax);
+            const float thresh = max(14.0, 0.35 * (lmax - lmin));
+            const float reject = saturate((out_dist - thresh) / 18.0);
+            softA *= (1.0 - reject);
+        }
     }
     // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;

@@ -105,6 +105,7 @@ const fn version<T>() -> u32 {
 /// `NV_LATENCY_MARKER_TYPE`.
 #[derive(Clone, Copy)]
 #[repr(u32)]
+#[allow(dead_code)]
 enum Kind {
     SimulationStart = 0,
     SimulationEnd = 1,
@@ -112,6 +113,10 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    OutOfBandRenderSubmitStart = 9,
+    OutOfBandRenderSubmitEnd = 10,
+    OutOfBandPresentStart = 11,
+    OutOfBandPresentEnd = 12,
 }
 
 struct Api {
@@ -439,7 +444,10 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::dlssfg::wait_previous_frame();
+        return;
+    };
     let frame = number();
     if sleep_enabled() {
         let _zone = vicecity_tracy::zone!("Reflex: the driver's sleep before the game tick");
@@ -455,6 +463,9 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
+    // Deterministic pre-tick GPU-fence cap when native/FSR/MVFG frame generation is
+    // active: prevents >1 real frame queuing ahead if NVAPI sleep returns early.
+    crate::dlssfg::wait_previous_frame();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -528,9 +539,11 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
+/// The title's submission ends and is ready to present: emits `SubmitEnd`
+/// and returns the Reflex frame ID (`0` without Reflex). The actual
+/// `PresentStart`/`PresentEnd` (or `OutOfBandPresentStart`/`End` for
+/// generated frames) is emitted right around the real `IDXGISwapChain::Present`.
+pub(crate) fn submit_end() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting()
         .current
@@ -538,7 +551,6 @@ pub(crate) fn present_begin() -> u64 {
         .unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
     frame
 }
@@ -555,12 +567,41 @@ pub(crate) fn presenting() -> u64 {
     }
 }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
+/// Marks the start of a real `IDXGISwapChain::Present` for `frame`.
+pub(crate) fn mark_present_start(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::PresentStart);
+    }
+}
+
+/// Marks the end of a real `IDXGISwapChain::Present` for `frame`.
+pub(crate) fn mark_present_end(frame: u64) {
     if frame != 0
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+    }
+}
+
+/// Marks the start of an out-of-band (interpolated/generated) `Present` for `frame`.
+pub(crate) fn mark_oob_present_start(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+        && !api.streamline
+    {
+        mark(api, frame, Kind::OutOfBandPresentStart);
+    }
+}
+
+/// Marks the end of an out-of-band (interpolated/generated) `Present` for `frame`.
+pub(crate) fn mark_oob_present_end(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+        && !api.streamline
+    {
+        mark(api, frame, Kind::OutOfBandPresentEnd);
     }
 }
 
@@ -583,6 +624,14 @@ pub(crate) fn line() {
             sleeps,
             slept as f64 / 1e3 / sleeps as f64,
             longest as f64 / 1e3,
+        );
+    }
+    let (cap_waits, cap_us) = crate::dlssfg::take_fence_cap_stats();
+    if cap_waits != 0 {
+        tracing::info!(
+            "  FG fence cap: {} waits before a game tick, {:.1} ms on average",
+            cap_waits,
+            cap_us as f64 / 1e3 / cap_waits as f64,
         );
     }
     tracing::debug!(

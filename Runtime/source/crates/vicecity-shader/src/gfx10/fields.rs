@@ -11,8 +11,9 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127; the
-    /// IR names scalars parked in VGPR lanes by the codes from 128 up
+    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives a code above 127 only
+    /// from an 8-bit VALU scalar destination, where it names no register;
+    /// the IR names scalars parked in VGPR lanes by the codes from 128 up
     /// (`crate::ir::PARKED`).
     Scalar {
         code: u8,
@@ -738,13 +739,9 @@ pub(super) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
         _ => {
             let mut parts = name.split('_');
-            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) {
+            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            {
                 return (type_dwords(dst), [type_dwords(src); 3]);
             }
             let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
@@ -813,9 +810,8 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
-    }
+    let g16 = a16 || name.ends_with("_g16");
+    whole
+        + if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs }
+        + if a16 { packed.div_ceil(2) } else { packed }
 }

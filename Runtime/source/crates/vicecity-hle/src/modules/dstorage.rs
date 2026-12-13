@@ -28,13 +28,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use vicecity_formats::bcpack::{self, Tables};
 use vicecity_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -286,8 +287,13 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static NEXT_FILE_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct File {
     file: std::fs::File,
+    /// Monotonic handle generation so `inflate_cache` never aliases a reopened
+    /// file at the same object address.
+    generation: u64,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -307,6 +313,7 @@ impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         File {
             file,
+            generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
@@ -487,8 +494,8 @@ struct Scheduler {
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// console's: 10x per level, counted against request sizes.
+const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -518,9 +525,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; 4],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; 4],
 }
 
 /// A queue's requests in the scheduler.
@@ -623,9 +630,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; 4],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; 4],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -683,6 +690,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::slow_thread();
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -885,7 +893,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1287,6 +1295,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    if let Some(result) = inflate_cache::serve(request) {
+        let data = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            })
+        })?;
+        return Ok(Served::Decoded);
+    }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1532,9 +1550,15 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
+            let whole = request.destination_size as usize;
             let out =
-                unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+                unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            // Every byte of the destination is written: those the request
+            // does not bring are zeros. Pooled mip read buffers are not
+            // zeroed on reuse, and detiling reads the full buffer.
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1553,6 +1577,13 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     vicecity_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1635,6 +1666,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::File::open(&path).unwrap(),
+            generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1758,6 +1790,7 @@ mod queue_tests {
                 .share_mode(0)
                 .open(&path)
                 .unwrap(),
+            generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1892,9 +1925,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; 4],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; 4],
         }
     }
 
@@ -2357,5 +2390,18 @@ mod queue_tests {
         );
         vicecity_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn the_rest_of_a_buffer_destination_is_zeroed() {
+        let mut out = [0xA5u8; 16];
+        zero_rest(&mut out, 10);
+        assert_eq!(out[..10], [0xA5; 10]);
+        assert_eq!(out[10..], [0; 6]);
+        let mut full = [0xA5u8; 4];
+        zero_rest(&mut full, 4);
+        assert_eq!(full, [0xA5; 4]);
+        zero_rest(&mut full, 9);
+        assert_eq!(full, [0xA5; 4]);
     }
 }

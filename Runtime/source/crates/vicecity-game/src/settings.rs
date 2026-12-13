@@ -60,6 +60,10 @@ pub enum Target {
     /// The title's first-person view (`vicecity_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Live ambient & scenario pedestrian crowd density multiplier (icecity_hle::population).
+    CrowdDensity,
+    /// Live road & parked vehicle traffic density multiplier (icecity_hle::population).
+    TrafficDensity,
     /// Display language for the layer's menu, overlay and advisor
     /// (`vicecity_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -94,6 +98,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::HardwareRT => Some("on"),
         }
     }
@@ -115,6 +120,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language
             | Target::HardwareRT => false,
         }
@@ -556,6 +563,50 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("VICECITY_FIRST_PERSON"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Advanced,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to reduce CPU AI and draw load.",
+        target: Target::CrowdDensity,
+        choices: &[
+            c("0%", 0.0),
+            c("10%", 0.10),
+            c("25%", 0.25),
+            c("40%", 0.40),
+            c("50%", 0.50),
+            c("65%", 0.65),
+            c("75%", 0.75),
+            c("85%", 0.85),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("VICECITY_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Advanced,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to reduce CPU simulation and draw load.",
+        target: Target::TrafficDensity,
+        choices: &[
+            c("0%", 0.0),
+            c("10%", 0.10),
+            c("25%", 0.25),
+            c("40%", 0.40),
+            c("50%", 0.50),
+            c("65%", 0.65),
+            c("75%", 0.75),
+            c("85%", 0.85),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.50),
+        ],
+        when: When::Now,
+        env: Some("VICECITY_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "scaling_mode",

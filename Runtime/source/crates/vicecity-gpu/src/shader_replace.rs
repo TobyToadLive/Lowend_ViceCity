@@ -1,5 +1,5 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
-//! the title program's hash (the binding contract: `shaders/replace/README.md`).
+//! the title program's hash (the binding contract: `README FILES\README - Shader replacements.txt`).
 //!
 //! The folder ([`folder`]) is `VICECITY_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
@@ -23,7 +23,9 @@
 //! The folder is read once per process, at [`open`]; every file is checked
 //! then and a file that is not a usable container is refused with one
 //! line. A refused file, or a replacement whose bindings the host does not
-//! declare, leaves the translation in place.
+//! declare, leaves the translation in place, as does one whose program uses
+//! native 16-bit types (`float16_t`, `SFI0`) on a host device without native
+//! 16-bit shader operations ([`device_refusal`]).
 //!
 //! Beside a container, `<hash>.<stage>.views` declares the structure views
 //! the replacement traces with ray queries ([`View`]): what the translation
@@ -160,6 +162,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Its program uses native 16-bit types ([`uses_native_16bit`]).
+    native_16bit: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -172,6 +176,9 @@ struct File {
     od: Option<Box<File>>,
     /// The build for a host without ray queries (the folder `no-ray-query`).
     no_ray_query: Option<Box<File>>,
+    /// Same program compiled with its diagnostic counters (`VICECITY_RT_COUNTS`,
+    /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
+    counted: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -223,7 +230,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "no-ray-query",
+        "no-ray-query/heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rt-counts",
+        "rt-counts/heap-2097152",
+    ] {
         let at = if sub.is_empty() {
             dir.to_path_buf()
         } else {
@@ -286,6 +302,14 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
         return file.wide.as_deref();
     }
     Some(file)
+}
+
+/// Whether the folder has a replacement for program `hash` of `stage`, which
+/// [`apply`] may put in place of its translation: its code reads the
+/// translation's table constant views through the lists
+/// (`vicecity_shader::emit::translate_with_lists`).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -564,6 +588,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        // Diagnostics builds only: plain builds never read `rt-counts/`.
+        with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -651,6 +677,25 @@ fn attach_variants(
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        // The counters only a diagnostics build reads (`crate::rt`, positions):
+        // a plain build leaves the folder alone.
+        if cfg!(feature = "diagnostics")
+            && let Some(mut counted) = load_variant(
+                &dir.join("rt-counts").join(&fname),
+                file,
+                "counters",
+                refused,
+            )
+        {
+            counted.wide = load_variant(
+                &dir.join("rt-counts").join("heap-2097152").join(&fname),
+                file,
+                "counters wide",
+                refused,
+            )
+            .map(Box::new);
+            file.counted = Some(Box::new(counted));
         }
     }
 }
@@ -917,6 +962,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         );
     }
     let bindings = bindings(&c)?;
+    let native_16bit = uses_native_16bit(&c);
     let digest = vicecity_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -927,14 +973,43 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        native_16bit,
         views: Vec::new(),
         heap: false,
         interface: None,
         wide: None,
         od: None,
         no_ray_query: None,
+        counted: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// `SFI0`'s feature bit for native 16-bit (low precision) types, which dxc
+/// sets for a program compiled with `-enable-16bit-types` that uses them
+/// (`float16_t`, `uint16_t`).
+const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
+
+/// Whether the container's program uses native 16-bit types (its `SFI0`
+/// feature bits), which only a device with native 16-bit shader operations
+/// runs.
+fn uses_native_16bit(c: &Container) -> bool {
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|b| {
+            u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_NATIVE_LOW_PRECISION != 0
+        })
+}
+
+/// Why a replacement cannot run on the host device, if it cannot: its
+/// program uses native 16-bit types (`uses`) and the device reports no
+/// native 16-bit shader operations (`device`, `crate::host::native_16bit_ops`).
+/// An unknown answer (no host device yet, as offline, or a failed query)
+/// refuses nothing: the pipeline's creation is then the test.
+fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
+    (uses && device == Some(false)).then_some(
+        "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
+    )
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1184,12 +1259,68 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+/// Returns `true` when the replacement for `(hash, stage)` has been audited to
+/// decode `BYTES_IN_HEAP` bit-31 table words (`(w >> 31u) != 0u -> HEAP_VIEW_SLOT`
+/// + `(w << 4u)` byte offset) for EVERY raw/CBV descriptor table entry it reads,
+/// allowing `apply()` to keep the translation's minimal `slot_views` instead of
+/// forcing `EVERY_ENTRY` CPU `CreateShaderResourceView` allocation per draw.
+/// Set `VICECITY_REPLACE_EVERY_SLOT=1` to force the legacy `EVERY_ENTRY` path.
+fn supports_bytes_in_heap(hash: &str, stage: &str) -> bool {
+    static FORCE_EVERY: OnceLock<bool> = OnceLock::new();
+    let force_every = *FORCE_EVERY.get_or_init(|| {
+        std::env::var("VICECITY_REPLACE_EVERY_SLOT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    });
+    if force_every {
+        return false;
+    }
+    matches!(
+        (stage, hash),
+        // 8 audited Mesh shaders (6 Wave 2A Ped Mesh + 2 VODKA/Stock Mesh)
+        ("mesh", "005fe88ec1bdc0c7")
+            | ("mesh", "093c64546c55554e")
+            | ("mesh", "0979c5189155cf3f")
+            | ("mesh", "41b1fbed3ee9b8ff")
+            | ("mesh", "4ee6e34d8e008c63")
+            | ("mesh", "ef5409053e14aa82")
+            | ("mesh", "5bd95fdec765c0d6")
+            | ("mesh", "f841ad74ec6e7367")
+            // 5 audited Zero-GS Vertex shaders
+            | ("vertex", "1d7b30217b395cd8")
+            | ("vertex", "23f70fe3863757dc")
+            | ("vertex", "25ebc92075b62822")
+            | ("vertex", "72c739b61097456d")
+            | ("vertex", "e732a8b4bea4c0dd")
+            // 14 audited Pixel shaders (7c649c42 & c3f65a5e intentionally excluded)
+            | ("pixel", "19acd330dacc8f32")
+            | ("pixel", "1cd9bc634417a981")
+            | ("pixel", "21e71a8255a23fba")
+            | ("pixel", "2d0cace65bc05bb2")
+            | ("pixel", "3084ebdc38f9b9ec")
+            | ("pixel", "41a3abc010f0e04d")
+            | ("pixel", "43e24028d4a1faef")
+            | ("pixel", "43fc2af1f70920f1")
+            | ("pixel", "456f02b52910aabc")
+            | ("pixel", "48e74d16cbfa45e3")
+            | ("pixel", "64ea0f3428db6a24")
+            | ("pixel", "6539386abadf88c7")
+            | ("pixel", "78a7a69c077ecfdc")
+            | ("pixel", "7fb750dd116507fe")
+    )
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
+    // A diagnostics build's counters variant, when it has one for the heap in use.
+    let o3_variant = base
+        .counted
+        .as_deref()
+        .and_then(pick_heap_variant)
+        .or_else(|| pick_heap_variant(base));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("VICECITY_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1256,6 +1387,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1293,15 +1434,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.half_accesses = 0;
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
-    // (`vicecity_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, vicecity_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // (`vicecity_shader::emit::BYTES_IN_HEAP`) — EXCEPT replacements explicitly
+    // audited to decode bit-31 `HEAP_VIEW_SLOT` + `(w << 4u)` byte offsets
+    // on every raw/CBV table entry they read, which keep the translation's
+    // minimal typed-only `slot_views` (eliminating 8k-12k/frame CPU
+    // CreateShaderResourceView stalls in dense pedestrian scenes).
+    let bytes_in_heap = supports_bytes_in_heap(hash, stage);
+    if !bytes_in_heap {
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, vicecity_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
@@ -1322,6 +1470,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        bytes_in_heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
@@ -1392,6 +1541,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -1761,6 +1911,64 @@ mod tests {
 }
 
 #[cfg(test)]
+mod native_16bit_tests {
+    use super::{Container, device_refusal, uses_native_16bit};
+
+    /// A container of one `SFI0` part holding `flags`.
+    fn with_features(flags: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&52u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"SFI0");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn the_native_low_precision_feature_bit_is_read_from_sfi0() {
+        // What dxc 1.10 writes for a cs_6_6 program using float16_t with
+        // -enable-16bit-types (0x40000), alone and with other feature bits beside it.
+        for flags in [0x4_0000, 0x4_0000 | 0x4000 | 0x2] {
+            let bytes = with_features(flags);
+            assert!(
+                uses_native_16bit(&Container::parse(&bytes).unwrap()),
+                "{flags:#x}"
+            );
+        }
+        for flags in [0, 0x4000 | 0x2, 0x10] {
+            let bytes = with_features(flags);
+            assert!(
+                !uses_native_16bit(&Container::parse(&bytes).unwrap()),
+                "{flags:#x}"
+            );
+        }
+        // No SFI0 part: nothing is required.
+        let mut none = with_features(0);
+        none.truncate(32);
+        none[24..28].copy_from_slice(&32u32.to_le_bytes());
+        none[28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!uses_native_16bit(&Container::parse(&none).unwrap()));
+    }
+
+    #[test]
+    fn only_a_device_known_to_lack_native_16bit_ops_refuses_a_16bit_replacement() {
+        assert!(device_refusal(true, Some(false)).is_some_and(|why| why.contains("16-bit")));
+        assert_eq!(device_refusal(true, Some(true)), None);
+        // Unknown (no host device yet, offline translate, failed query): not refused here.
+        assert_eq!(device_refusal(true, None), None);
+        for device in [Some(false), Some(true), None] {
+            assert_eq!(device_refusal(false, device), None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod env_tests {
     use super::{named_folder, off_value};
     use std::ffi::OsStr;
@@ -1790,5 +1998,34 @@ mod env_tests {
         );
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    #[test]
+    fn bytes_in_heap_whitelist_includes_audited_graphics_and_excludes_unsafe() {
+        for h in [
+            "005fe88ec1bdc0c7",
+            "093c64546c55554e",
+            "0979c5189155cf3f",
+            "41b1fbed3ee9b8ff",
+            "4ee6e34d8e008c63",
+            "ef5409053e14aa82",
+            "5bd95fdec765c0d6",
+            "f841ad74ec6e7367",
+        ] {
+            assert!(
+                super::supports_bytes_in_heap(h, "mesh"),
+                "{h} mesh should support bytes_in_heap"
+            );
+        }
+        assert!(super::supports_bytes_in_heap("19acd330dacc8f32", "pixel"));
+        assert!(super::supports_bytes_in_heap("25ebc92075b62822", "vertex"));
+        // Excluded / non-HEAP_VIEW_SLOT replacements MUST stay EVERY_ENTRY:
+        assert!(!super::supports_bytes_in_heap("7c649c422f6208e4", "pixel"));
+        assert!(!super::supports_bytes_in_heap("c3f65a5eb6b8cbb3", "pixel"));
+        assert!(!super::supports_bytes_in_heap(
+            "0452fc2d2e2fc4c3",
+            "compute"
+        ));
+        assert!(!super::supports_bytes_in_heap("4ee6e34d8e008c63", "pixel"));
     }
 }

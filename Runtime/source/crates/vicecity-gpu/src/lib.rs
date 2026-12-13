@@ -19,6 +19,7 @@
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod async_residency;
 mod barriers;
 mod bufobj;
 pub mod bvh;
@@ -31,10 +32,13 @@ mod constcheck;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+mod cullfirst;
+mod directslab;
 pub mod dlss;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+mod drivercache;
 pub mod ffx;
 pub mod framewaits;
 pub mod fsr;
@@ -42,8 +46,10 @@ mod fsrfg;
 pub mod heapfeed;
 mod heaps;
 mod hostmem;
+mod keptagain;
 mod made;
 pub mod mfg;
+mod mip_bias;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod mvfg;
@@ -56,19 +62,21 @@ mod passes;
 pub mod passrec;
 pub mod pieces;
 mod pix;
+mod placedrt;
 mod poolheap;
+mod present_queue;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 pub mod slfg;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 mod sparse;
+mod submitahead;
 mod submitzones;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 mod texheap;
-mod vicecity_bus;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
 #[cfg(feature = "diagnostics")]
@@ -87,8 +95,6 @@ mod halves;
 pub mod hdr;
 mod host;
 pub(crate) mod hudless;
-#[cfg(feature = "hwrt")]
-pub mod hwrt;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -135,6 +141,7 @@ pub mod texevents;
 mod texlevels;
 mod texture;
 mod titleviews;
+mod ui_half;
 mod vmcalls;
 mod watch;
 pub mod wcdemand;
@@ -145,8 +152,8 @@ mod writers;
 pub use host::hardware_adapters;
 pub use host::{
     WINDOW_NAME, WindowMessageHandler, alt_enter, brand_window, dispatch_presenter_message,
-    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    set_borderless, set_window_icons,
+    on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, set_borderless, set_window_icons,
 };
 pub use hostmem::title_wc_heap;
 pub use output_mode::{set_default_present_cap, set_present_size};

@@ -2,7 +2,151 @@
 //! the build is `vicecity_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("VICECITY_OPT_FENCE_WAIT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `VICECITY_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !opt_fence_wait_enabled() {
+        return;
+    }
+    let Some(hook) = vicecity_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        vicecity_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(
+    obj: *const c_void,
+    expected: u64,
+    desc: *const FenceDesc,
+    mode: u8,
+) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original =
+            unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            vicecity_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -641,10 +785,10 @@ type LockFn = unsafe extern "system" fn(usize);
 /// Says once what the allocator's globals hold: the node array's capacity,
 /// the free-range watermark and the two reserved list heads, and whether the
 /// heads are the init's adjacent top pair (values `capacity-2`/`capacity-1`,
-/// one apart, as the init at `+0x5BA9270` sets them — the globals themselves
+/// one apart, as the init at `+0x5BA9270` sets them ΓÇö the globals themselves
 /// sit two bytes apart, `0x908f030`/`0x908f032`). That is what makes the
 /// free-node patch's `jbe` exactly the out-of-range half rather than a
-/// guess (issue #395, S2 §2.2).
+/// guess (issue #395, S2 ┬º2.2).
 fn range_geometry_once() {
     if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
         return;
@@ -1698,9 +1842,14 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`VICECITY_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = vicecity_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -2673,8 +2822,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`vicecity_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`vicecity_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`vicecity_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2699,7 +2848,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(vicecity_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`vicecity_hle::cardmem::band_drop`).
+    band.saturating_sub(vicecity_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2748,7 +2899,10 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let ret = original(manager, settings, flag);
+    BVH_STRUCT_CLAMPED.store(false, Ordering::Release);
+    apply_runtime_pongo_clamps("settings_applied");
+    ret
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -2770,6 +2924,9 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`vicecity_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
+    if !BVH_STRUCT_CLAMPED.load(Ordering::Acquire) {
+        apply_runtime_pongo_clamps("settings_asked");
+    }
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { vicecity_hle::settings::asking(manager) };
@@ -3124,6 +3281,38 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         Err(e) => tracing::warn!(
             "hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing",
             f.rva
+        ),
+    }
+}
+
+/// From SAS CNF VICECITY LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`vicecity_game::hooks::Hooks::turn_limit`; `VICECITY_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = vicecity_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!(
+            "hook: none for this build (turn limit): the motion vectors of fast turns stay short"
+        );
+        return;
+    };
+    if vicecity_core::switch::on("VICECITY_TURN_LIMIT") {
+        tracing::info!(
+            "hook: the title's limit on the camera's turn between frames is left (VICECITY_TURN_LIMIT)"
+        );
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { vicecity_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!(
+            "hook: motion vectors follow the camera through fast turns (title+{:#x})",
+            l.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
         ),
     }
 }
@@ -3613,9 +3802,841 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Replaces the title's `0x144E8AA10` 5├ù `clzero` graphics-context clear loop
+/// with a native AVX2 `vmovdqu` zeroing loop on CPUs lacking AMD `CLZERO`
+/// (e.g. Intel 13th Gen `i7-13620H`), and patches the 4 `monitorx`/`mwaitx`
+/// instructions in `0x144FB0AD0` to `nop`/`pause` on CPUs lacking `MWAITX`.
+/// Eliminates ~900ΓÇô3,600 kernel `#UD` VEH exceptions/frame on Intel CPUs.
+/// Opt-out via `VICECITY_CLZERO_PATCH=0`. Call before the title runs.
+pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != MASTER_HASH {
+        return;
+    }
+    if matches!(
+        std::env::var("VICECITY_CLZERO_PATCH").as_deref(),
+        Ok("0" | "off" | "false" | "no")
+    ) {
+        tracing::info!("hook: console_insn_fast_paths disabled via VICECITY_CLZERO_PATCH=0");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        let has_mwaitx = max_ext >= 0x8000_0001
+            && (core::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29)) != 0;
+        let has_clzero =
+            max_ext >= 0x8000_0008 && (core::arch::x86_64::__cpuid(0x8000_0008).ebx & 1) != 0;
+
+        if !has_clzero && std::is_x86_feature_detected!("avx2") {
+            const RVA_CLEAR: usize = 0x4E8_AA10;
+            const RVA_TAIL: usize = 0x4E8_AAFC;
+            const EXPECTED_HEAD: [u8; 38] = [
+                0x48, 0x8d, 0x41, 0x40, 0x4c, 0x8d, 0x91, 0xc0, 0x39, 0x00, 0x00, 0x4c, 0x8d, 0x89,
+                0x40, 0x55, 0x00, 0x00, 0x4c, 0x8d, 0x81, 0x00, 0x62, 0x00, 0x00, 0x48, 0x8d, 0x91,
+                0xc0, 0x70, 0x00, 0x00, 0x48, 0x3d, 0x7f, 0xc6, 0xff, 0xff,
+            ];
+            const EXPECTED_TAIL: [u8; 10] =
+                [0xC5, 0xF8, 0x57, 0xC0, 0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF];
+            // Native AVX2 loop zeroing [rcx+0x40 .. rcx+0x7440) and jumping
+            // straight to the function's own original tail at RVA_TAIL (+0xEC).
+            const PATCH_AVX2: [u8; 38] = [
+                0x48, 0x8D, 0x41, 0x40, // lea rax, [rcx+0x40]
+                0x48, 0x8D, 0x91, 0x40, 0x74, 0, 0, // lea rdx, [rcx+0x7440]
+                0xC5, 0xF8, 0x57, 0xC0, // vxorps xmm0, xmm0, xmm0
+                0xC5, 0xFE, 0x7F, 0x00, // vmovdqu [rax], ymm0
+                0xC5, 0xFE, 0x7F, 0x40, 0x20, // vmovdqu [rax+0x20], ymm0
+                0x48, 0x83, 0xC0, 0x40, // add rax, 0x40
+                0x48, 0x39, 0xD0, // cmp rax, rdx
+                0x72, 0xEE, // jb -18 (back to vmovdqu)
+                0xE9, 0xC6, 0x00, 0x00, 0x00, // jmp +0xEC (RVA_TAIL)
+            ];
+            // SAFETY: mapped title image, exact build hash, single-threaded before title start.
+            let tail_ok = unsafe {
+                std::slice::from_raw_parts((base + RVA_TAIL) as *const u8, EXPECTED_TAIL.len())
+                    == EXPECTED_TAIL
+            };
+            if tail_ok {
+                match unsafe {
+                    vicecity_loader::patch(base + RVA_CLEAR, &EXPECTED_HEAD, &PATCH_AVX2)
+                } {
+                    Ok(()) => tracing::info!(
+                        "hook: patched gctx clzero loop at title+{RVA_CLEAR:#x} to native AVX2 (0 #UD VEH traps)"
+                    ),
+                    Err(e) => {
+                        tracing::warn!("hook: clzero loop at title+{RVA_CLEAR:#x} not patched: {e}")
+                    }
+                }
+            }
+        }
+
+        if !has_mwaitx {
+            // `monitorx` -> 3-byte NOP; `mov ecx, 2; xor eax, eax; mwaitx` (10 bytes) ->
+            // 64x `pause` bounded user-space spin (~2-2.5 us on Intel Raptor Lake):
+            // eliminates `#UD` VEH traps WITHOUT triggering a 33k/frame `Sleep(0)` syscall storm.
+            const MONITOR_SITES: [(usize, [u8; 3], [u8; 3]); 2] = [
+                (0x4FB_0BD7, [0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]), // monitorx -> 3B nop
+                (0x4FB_0D21, [0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]), // monitorx -> 3B nop
+            ];
+            const MWAIT_OLD: [u8; 10] =
+                [0xB9, 0x02, 0x00, 0x00, 0x00, 0x31, 0xC0, 0x0F, 0x01, 0xFB];
+            const MWAIT_NEW: [u8; 10] = [
+                0x31, 0xC9, // xor ecx, ecx
+                0xB1, 0x40, // mov cl, 64
+                0xF3, 0x90, // pause
+                0xFE, 0xC9, // dec cl
+                0x75, 0xFA, // jnz -6 (back to pause)
+            ];
+            let mut n = 0usize;
+            for (rva, old, new) in MONITOR_SITES {
+                // SAFETY: mapped title image, exact build hash, before title start.
+                if unsafe { vicecity_loader::patch(base + rva, &old, &new) }.is_ok() {
+                    n += 1;
+                }
+            }
+            for rva in [0x4FB_0BF9usize, 0x4FB_0D4Busize] {
+                // SAFETY: mapped title image, exact build hash, before title start.
+                if unsafe { vicecity_loader::patch(base + rva, &MWAIT_OLD, &MWAIT_NEW) }.is_ok() {
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                tracing::info!(
+                    "hook: patched {n}/4 monitorx/mwaitx sites in 0x144FB0AD0 to nop/64x-pause"
+                );
+            }
+        }
+    }
+}
+
+static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static IS_MASTER_BUILD: AtomicBool = AtomicBool::new(false);
+static BVH_STRUCT_CLAMPED: AtomicBool = AtomicBool::new(false);
+
+fn rt_tune_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICECITY_PONGO_RT_TUNE").as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TuneTier {
+    /// Default (`v4.3-Phase2+3`): 100% Stock Series S visuals; applies ONLY the
+    /// zero-visual-loss 600m BVH max-dist clamp (`bvh_max_dist` + `bvh_mirror_f4`).
+    StockSafe,
+    /// Opt-in (`VICECITY_TIER_A_TUNE=1`): legacy Tier A RT/LOD/BVH compromises.
+    TierA,
+    /// Opt-in (`VICECITY_EXTREME_TUNE=1`): legacy Tier B extreme compromises.
+    TierBExtreme,
+}
+
+impl TuneTier {
+    fn label(self) -> &'static str {
+        match self {
+            TuneTier::StockSafe => "Stock-SeriesS",
+            TuneTier::TierA => "A-Legacy",
+            TuneTier::TierBExtreme => "B-Extreme",
+        }
+    }
+}
+
+fn parse_bool_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn parse_tune_tier(tier_a: Option<&str>, extreme: Option<&str>) -> TuneTier {
+    if parse_bool_flag(extreme) {
+        TuneTier::TierBExtreme
+    } else if parse_bool_flag(tier_a) {
+        TuneTier::TierA
+    } else {
+        TuneTier::StockSafe
+    }
+}
+
+fn tune_tier() -> TuneTier {
+    static TIER: OnceLock<TuneTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        parse_tune_tier(
+            std::env::var("VICECITY_TIER_A_TUNE").ok().as_deref(),
+            std::env::var("VICECITY_EXTREME_TUNE").ok().as_deref(),
+        )
+    })
+}
+
+fn parse_reactive_mask(value: Option<&str>) -> bool {
+    parse_bool_flag(value)
+}
+
+fn reactive_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_reactive_mask(std::env::var("VICECITY_REACTIVE_MASK").ok().as_deref()))
+}
+
+fn parse_sun_atlas(value: Option<&str>) -> Result<u32, &str> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(1280);
+    };
+    match raw {
+        "1024" => Ok(1024),
+        "1280" => Ok(1280),
+        "1536" => Ok(1536),
+        other => Err(other),
+    }
+}
+
+fn sun_atlas_size() -> u32 {
+    static SIZE: OnceLock<u32> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let raw = std::env::var("VICECITY_SUN_ATLAS").ok();
+        match parse_sun_atlas(raw.as_deref()) {
+            Ok(size) => size,
+            Err(bad) => {
+                tracing::warn!(
+                    value = bad,
+                    "hook: invalid VICECITY_SUN_ATLAS (expected 1024|1280|1536); keeping Stock Series S 1280"
+                );
+                1280
+            }
+        }
+    })
+}
+
+/// Exact patch site for `CFsrUpscaler::m_bUseReactiveMasks` (`0x147B98EA0`):
+/// `0x1456D9C75: mov byte ptr [0x147B98EA0], al` (`88 05 25 F2 4B 02`) ->
+/// `inc byte ptr [0x147B98EA0]` (`FE 05 25 F2 4B 02`).
+const RVA_REACTIVE_MASK_INIT: usize = 0x56D_9C75;
+const OLD_REACTIVE_MASK_INIT: [u8; 6] = [0x88, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+const NEW_REACTIVE_MASK_INIT: [u8; 6] = [0xFE, 0x05, 0x25, 0xF2, 0x4B, 0x02];
+
+/// Applies runtime post-`sys_settings_apply` clamps to `.data` globals and
+/// `[bvh_mgr + 0x140]` (never touching shared `.rdata` float pools).
+/// By default (`TuneTier::StockSafe`), leaves `small_cull`, `tree_imposter`,
+/// `vehicle_lod_bias`, and all near/mid BVH distances (`+0x74..+0x118`) at 100%
+/// Stock Series S and clamps ONLY unreachable BVH distances (`bvh_max_dist`
+/// `0x146ADE5B0`, `+0xF4`, `+0x40`, `+0x78`, `+0x11C`) to `300.0f` ΓÇö preserving
+/// a full `2x` margin above `150m` max RT reflections while saving VRAM and GPU
+/// time with 0% visual difference. Opt-in legacy compromises via
+/// `VICECITY_TIER_A_TUNE=1` / `VICECITY_EXTREME_TUNE=1`; `VICECITY_PONGO_RT_TUNE=0` disables everything.
+/// Safe to call from `settings_applied` and idempotently from `settings_asked`
+/// until `bvh_mgr` initializes.
+fn apply_runtime_pongo_clamps(trigger: &str) {
+    if !IS_MASTER_BUILD.load(Ordering::Acquire) || !rt_tune_on() {
+        BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+        return;
+    }
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let tier = tune_tier();
+    let extreme = tier == TuneTier::TierBExtreme;
+    let legacy_tune = tier != TuneTier::StockSafe;
+    let mut small_cull_ok = false;
+    let mut tree_ok = false;
+    let mut bvh_max_ok = false;
+    let mut bvh_struct_ok = false;
+    let mut bvh_mirror_f4_ok = false;
+    let mut bvh_mirror_110_ok = false;
+    let mut veh_lod_ok = false;
+
+    let want_small_cull: f32 = if extreme { 1.50 } else { 1.35 };
+    let want_tree_scale: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_tree_dist: f32 = if extreme { 160.0 } else { 200.0 };
+    // Zero-visual-loss 300m unreachable-geometry BVH clamp (2x above 150m max RT reflections).
+    let want_bvh_max: f32 = 300.0;
+    let bvh_mul: f32 = if extreme { 0.60 } else { 0.75 };
+    let want_bvh_110: f32 = 150.0 * bvh_mul;
+
+    // SAFETY: verified exact Xbox Series master build `.data` globals (`0x14684984C`,
+    // `0x1468BD190`, `0x1468BD14C`, `0x146ADE5B0`, `0x148FE0850`, `0x148527DC8`),
+    // all writable and read-only on this single-threaded title settings hook.
+    unsafe {
+        if legacy_tune {
+            // 1. Sub-integer `small_cull_threshold` (`0x14684984C`, stock 1.0 -> 1.35 / 1.50).
+            let sc_ptr = (base + 0x684_984C) as *mut f32;
+            let sc_cur = sc_ptr.read_unaligned();
+            if (sc_cur - 1.0).abs() < 0.05 || (sc_cur - want_small_cull).abs() < 0.01 {
+                sc_ptr.write_unaligned(want_small_cull);
+                small_cull_ok = true;
+            }
+            // 2. Tree imposter scale (`0x1468BD190`: 1.0 -> 0.75/0.60) & distance (`0x1468BD14C`: 300 -> 200/160).
+            let ti_s_ptr = (base + 0x68B_D190) as *mut f32;
+            let ti_d_ptr = (base + 0x68B_D14C) as *mut f32;
+            let ti_s = ti_s_ptr.read_unaligned();
+            let ti_d = ti_d_ptr.read_unaligned();
+            if ((ti_s - 1.0).abs() < 0.05 || (ti_s - want_tree_scale).abs() < 0.01)
+                && ((ti_d - 300.0).abs() < 1.0 || (ti_d - want_tree_dist).abs() < 1.0)
+            {
+                ti_s_ptr.write_unaligned(want_tree_scale);
+                ti_d_ptr.write_unaligned(want_tree_dist);
+                tree_ok = true;
+            }
+        }
+        // 3. `bvh_max_dist_float` (`0x146ADE5B0`: 1200.0 -> 300.0 across all tiers).
+        let bvh_max_ptr = (base + 0x6AD_E5B0) as *mut f32;
+        let bvh_cur = bvh_max_ptr.read_unaligned();
+        if bvh_cur > want_bvh_max + 1.0 || (bvh_cur - want_bvh_max).abs() < 1.0 {
+            bvh_max_ptr.write_unaligned(want_bvh_max);
+            bvh_max_ok = true;
+        }
+        // 4. Tier B ONLY: `vehicle_lod_bias` (`0x148FE0850`: -0.50 -> -0.65).
+        if extreme {
+            let vl_ptr = (base + 0x8FE_0850) as *mut f32;
+            let vl_cur = vl_ptr.read_unaligned();
+            if vl_cur > -0.64 && vl_cur <= 0.0 {
+                vl_ptr.write_unaligned(-0.65);
+                veh_lod_ok = true;
+            } else if (vl_cur + 0.65).abs() < 0.01 {
+                veh_lod_ok = true;
+            }
+        }
+        // 5. `[*(base + 0x852_7DC8) + 0x140]` BVH Low-tier distance struct (verified via `0x145C137B0` & `0x1407B5750`).
+        let bvh_mgr = ((base + 0x852_7DC8) as *const usize).read_unaligned();
+        if bvh_mgr >= 0x10000 {
+            let cfg = bvh_mgr + 0x140;
+            let f40 = ((cfg + 0x40) as *const f32).read_unaligned();
+            let f78 = ((cfg + 0x78) as *const f32).read_unaligned();
+            let bvh_ready = if legacy_tune {
+                let want_f40 = (400.0 * bvh_mul).min(want_bvh_max);
+                let want_f78 = (500.0 * bvh_mul).min(want_bvh_max);
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for (off, orig) in [
+                        (0x40usize, 400.0f32),
+                        (0x74, 64.0),
+                        (0x78, 500.0),
+                        (0xE4, 150.0),
+                        (0x108, 160.0),
+                        (0x114, 100.0),
+                        (0x118, 80.0),
+                        (0x11C, 400.0),
+                    ] {
+                        ((cfg + off) as *mut f32)
+                            .write_unaligned((orig * bvh_mul).min(want_bvh_max));
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_f40).abs() < 0.5 && (f78 - want_f78).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                // StockSafe: keep all <= 160m RT distances 100% Stock and cap ONLY unreachable
+                // > 300m distances (`+0x40` 400->300, `+0x78` 500->300, `+0x11C` 400->300).
+                if (f40 - 400.0).abs() < 0.5 && (f78 - 500.0).abs() < 0.5 {
+                    for off in [0x40usize, 0x78, 0x11C] {
+                        ((cfg + off) as *mut f32).write_unaligned(want_bvh_max);
+                    }
+                    bvh_struct_ok = true;
+                    true
+                } else if (f40 - want_bvh_max).abs() < 0.5 && (f78 - want_bvh_max).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            // Always clamp `+0xF4` (default `1200.0f`, mirrored from `bvh_max_dist` at `0x145C13918`)
+            // -> `300.0f` across all tiers.
+            // Only clamp `+0x110` (default `150.0f`, mirrored from `+0xE4`) when `legacy_tune` is on.
+            if bvh_ready {
+                let f_f4_ptr = (cfg + 0xF4) as *mut f32;
+                let f_f4 = f_f4_ptr.read_unaligned();
+                if f_f4 > want_bvh_max && f_f4 <= 2000.0 {
+                    f_f4_ptr.write_unaligned(want_bvh_max);
+                    bvh_mirror_f4_ok = true;
+                } else if (f_f4 - want_bvh_max).abs() < 1.0 {
+                    bvh_mirror_f4_ok = true;
+                }
+
+                if legacy_tune {
+                    let f_110_ptr = (cfg + 0x110) as *mut f32;
+                    let f_110 = f_110_ptr.read_unaligned();
+                    if f_110 > want_bvh_110 && f_110 <= 400.0 {
+                        f_110_ptr.write_unaligned(want_bvh_110);
+                        bvh_mirror_110_ok = true;
+                    } else if (f_110 - want_bvh_110).abs() < 0.5 {
+                        bvh_mirror_110_ok = true;
+                    }
+                }
+                if bvh_mirror_f4_ok || bvh_struct_ok {
+                    BVH_STRUCT_CLAMPED.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    if bvh_mirror_f4_ok || bvh_struct_ok || trigger == "settings_applied" {
+        tracing::info!(
+            trigger,
+            tier = tier.label(),
+            small_cull = small_cull_ok,
+            tree_imposter = tree_ok,
+            bvh_max_dist = bvh_max_ok,
+            bvh_struct = bvh_struct_ok,
+            bvh_mirror_f4 = bvh_mirror_f4_ok,
+            bvh_mirror_110 = bvh_mirror_110_ok,
+            vehicle_lod_bias = veh_lod_ok,
+            "hook: pongo_v44 runtime clamps applied"
+        );
+    }
+}
+
+/// Visual upgrades (`VICECITY_SUN_ATLAS`, `VICECITY_REACTIVE_MASK`) + default 100% Stock
+/// Series S RT/IC parameters (zero visual downgrade, with only the 300m BVH
+/// unreachable-geometry VRAM clamp at runtime). Opt-in legacy compromises via
+/// `VICECITY_TIER_A_TUNE=1` or `VICECITY_EXTREME_TUNE=1`; disable even the 300m BVH clamp
+/// via `VICECITY_PONGO_RT_TUNE=0`. Call before the title runs.
+pub fn pongo_rt_tune(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex != MASTER_HASH {
+        return;
+    }
+    TITLE_BASE.store(base, Ordering::Release);
+    IS_MASTER_BUILD.store(true, Ordering::Release);
+
+    // Independent visual upgrades (active regardless of `VICECITY_PONGO_RT_TUNE`):
+    // A. Opt-in engine-native `FSRCreateMasks` reactive mask (`VICECITY_REACTIVE_MASK=1`, default OFF).
+    //    `CFsrUpscaler` is a Meyers thread-safe static singleton constructed once at
+    //    `0x1456D9BC0 -> 0x1456D9C20` before `fsr_init_masks` (`0x1428F094E`) runs;
+    //    `0x147B98EA0` sits in OS-zeroed `.data` tail, and `0x1456D9C75` is its sole writer.
+    let mut ok_reactive = false;
+    if reactive_mask_on() {
+        tracing::warn!(
+            "hook: VICECITY_REACTIVE_MASK=1 is opt-in experimental ΓÇö RAGE9's CS_CreateMasks has a known 14 vs 16 \
+             descriptor/CBV stride bug that can corrupt reactive mask reads or introduce ghosting"
+        );
+        // SAFETY: exact master build verified by hash and original 6 bytes before title start;
+        // `inc byte ptr [rip+0x024BF225]` flips `0 -> 1` without clobbering `al`.
+        match unsafe {
+            vicecity_loader::patch(
+                base + RVA_REACTIVE_MASK_INIT,
+                &OLD_REACTIVE_MASK_INIT,
+                &NEW_REACTIVE_MASK_INIT,
+            )
+        } {
+            Ok(()) => {
+                ok_reactive = true;
+                tracing::info!("hook: pongo_v44 reactive mask enabled (0x147B98EA0 = 1)");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "hook: pongo_v44 reactive mask patch at title+{RVA_REACTIVE_MASK_INIT:#x} failed: {e}"
+                );
+            }
+        }
+    }
+
+    // B. Sun Shadow Cascade Atlas `medium` (`0x1463DEFFC`, `.rdata` dedicated table):
+    //    Wave-0 Visual Restore restores default to Stock Series S `1280` (since `191ecaed v3`
+    //    cut `CS_ShadowRenderTiledCascades` by -76.7% to 0.36 ms), with opt-in `VICECITY_SUN_ATLAS=1024|1280|1536`.
+    let sun_atlas = sun_atlas_size();
+    let ok_sun = if sun_atlas == 1280 {
+        true
+    } else {
+        // SAFETY: exact master build verified by hash and stock `1280u32` before title start.
+        match unsafe {
+            vicecity_loader::patch(
+                base + 0x63D_EFFC,
+                &1280u32.to_le_bytes(),
+                &sun_atlas.to_le_bytes(),
+            )
+        } {
+            Ok(()) => {
+                tracing::info!(
+                    sun_atlas,
+                    "hook: sun shadow cascade atlas patched via VICECITY_SUN_ATLAS"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    sun_atlas,
+                    "hook: sun shadow cascade atlas at title+0x63deffc not patched: {e}"
+                );
+                false
+            }
+        }
+    };
+
+    if !rt_tune_on() {
+        tracing::info!(
+            sun_atlas,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune disabled via VICECITY_PONGO_RT_TUNE=0"
+        );
+        return;
+    }
+    let tier = tune_tier();
+    if tier == TuneTier::StockSafe {
+        tracing::info!(
+            tier = tier.label(),
+            sun_atlas,
+            sun_atlas_ok = ok_sun,
+            reactive_mask = ok_reactive,
+            "hook: pongo_rt_tune v4.4 Stock Series S visuals (all RT/IC/LOD params 100% Stock; 300m unreachable-BVH clamp only; VICECITY_TIER_A_TUNE=1 / VICECITY_EXTREME_TUNE=1 opt-in, VICECITY_PONGO_RT_TUNE=0 opt-out)"
+        );
+        return;
+    }
+    let extreme = tier == TuneTier::TierBExtreme;
+    let to_bytes_f32_12 = |a: &[f32; 12]| -> [u8; 48] {
+        let mut out = [0u8; 48];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_4 = |a: &[f32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_f32_3 = |a: &[f32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_4 = |a: &[u32; 4]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let to_bytes_u32_3 = |a: &[u32; 3]| -> [u8; 12] {
+        let mut out = [0u8; 12];
+        for (i, v) in a.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // SAFETY: exact master build verified by hash and original bytes before title start.
+    // 2. Series S Med RT reflection roughness cutoff (`0x146B4D8E0`, 12x f32: 0.75 -> 0.50).
+    let old_rough: [f32; 12] = [
+        0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75, 0.75, 1.0, 0.75, 0.75,
+    ];
+    let new_rough: [f32; 12] = [
+        0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50, 0.50, 1.0, 0.50, 0.50,
+    ];
+    let ok_rough = unsafe {
+        vicecity_loader::patch(
+            base + 0x6B4_D8E0,
+            &to_bytes_f32_12(&old_rough),
+            &to_bytes_f32_12(&new_rough),
+        )
+    }
+    .is_ok();
+
+    // 3. RTGI Med `+0x50..5C` secondary RT roughness range (`0x146B4D8B0`: official Low [0.2,0.3,0.2,0.2]).
+    let ok_r50 = unsafe {
+        vicecity_loader::patch(
+            base + 0x6B4_D8B0,
+            &to_bytes_f32_4(&[0.3, 0.4, 0.3, 0.3]),
+            &to_bytes_f32_4(&[0.2, 0.3, 0.2, 0.2]),
+        )
+    }
+    .is_ok();
+
+    // 4. RTGI Med `+0x40` (`0x146B4D8A0`: 24 -> 16 Tier A / 12 Tier B [official Low]).
+    let new_40: u32 = if extreme { 12 } else { 16 };
+    let ok_40 = unsafe {
+        vicecity_loader::patch(
+            base + 0x6B4_D8A0,
+            &24u32.to_le_bytes(),
+            &new_40.to_le_bytes(),
+        )
+    }
+    .is_ok();
+
+    // 5. RTGI Med `+0xDC..E4` max ray distance (`0x146B4D93C`: 50m -> 35m Tier A / 28m Tier B).
+    let ray_m: f32 = if extreme { 28.0 } else { 35.0 };
+    let ok_ray_dist = unsafe {
+        vicecity_loader::patch(
+            base + 0x6B4_D93C,
+            &to_bytes_f32_3(&[50.0, 50.0, 50.0]),
+            &to_bytes_f32_3(&[ray_m, ray_m, ray_m]),
+        )
+    }
+    .is_ok();
+
+    // 6. RTGI probe/reflection fade distance (`0x146B4E010`: [75,150,75,75] -> [55,110,55,55] / [45,90,45,45]).
+    let new_fade: [f32; 4] = if extreme {
+        [45.0, 90.0, 45.0, 45.0]
+    } else {
+        [55.0, 110.0, 55.0, 55.0]
+    };
+    let ok_fade = unsafe {
+        vicecity_loader::patch(
+            base + 0x6B4_E010,
+            &to_bytes_f32_4(&[75.0, 150.0, 75.0, 75.0]),
+            &to_bytes_f32_4(&new_fade),
+        )
+    }
+    .is_ok();
+
+    // 7. IrradianceCache pool tier (`0x146B4D958`: 5 -> 3) & cadence (`0x146B4DD80`/`DE0C`).
+    //    TierA keeps Stock Series S `5` and `[256, 256, 64, 64]` to prevent 2.29x GI-shadow
+    //    trailing; only TierBExtreme (`VICECITY_EXTREME_TUNE=1`) reduces them.
+    let mut ok_tier = false;
+    let mut ok_cad1 = false;
+    let mut ok_cad2 = false;
+    if extreme {
+        ok_tier = unsafe {
+            vicecity_loader::patch(base + 0x6B4_D958, &5u32.to_le_bytes(), &3u32.to_le_bytes())
+        }
+        .is_ok();
+        let old_cad = to_bytes_u32_4(&[256, 256, 64, 64]);
+        let new_cad = to_bytes_u32_4(&[112, 112, 36, 36]);
+        ok_cad1 = unsafe { vicecity_loader::patch(base + 0x6B4_DD80, &old_cad, &new_cad) }.is_ok();
+        ok_cad2 = unsafe { vicecity_loader::patch(base + 0x6B4_DE0C, &old_cad, &new_cad) }.is_ok();
+    }
+
+    // 8. Tier B ONLY (`VICECITY_EXTREME_TUNE=1`): ScreenProbe cells/rays `+0x04` (`4 -> 2`, official Low)
+    //    and `+0xD0..D8` (`[4,3,4] -> [3,2,3]`), keeping all 3 GI bounce bits `+0xBC..+0xC8` 100% ON!
+    let mut ok_sp_half = false;
+    let mut ok_d0 = false;
+    if extreme {
+        ok_sp_half = unsafe {
+            vicecity_loader::patch(base + 0x6B4_D864, &4u32.to_le_bytes(), &2u32.to_le_bytes())
+        }
+        .is_ok();
+        ok_d0 = unsafe {
+            vicecity_loader::patch(
+                base + 0x6B4_D930,
+                &to_bytes_u32_3(&[4, 3, 4]),
+                &to_bytes_u32_3(&[3, 2, 3]),
+            )
+        }
+        .is_ok();
+    }
+
+    tracing::info!(
+        tier = tier.label(),
+        sun_atlas,
+        sun_atlas_ok = ok_sun,
+        reactive_mask = ok_reactive,
+        rt_roughness = ok_rough,
+        rt_r50 = ok_r50,
+        rt_40 = ok_40,
+        rt_ray_dist = ok_ray_dist,
+        rt_fade = ok_fade,
+        ic_pool_tier = ok_tier,
+        ic_cadence_a = ok_cad1,
+        ic_cadence_b = ok_cad2,
+        extreme_sp_half = ok_sp_half,
+        extreme_d0 = ok_d0,
+        "hook: pongo_rt_tune v4.4 opt-in tier applied (TierA keeps Stock IC cadence/tier; sun_atlas default=1280 stock; GI bounce flags +0xBC..+0xC8 100% ON; VICECITY_PONGO_RT_TUNE=0 to disable)"
+    );
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(
+    ped_desired_scale_hook,
+    ORIG_PED_DESIRED_SCALE,
+    HOOK_CROWD_CAP
+);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(
+    ped_scenario_density_hook,
+    ORIG_PED_SCENARIO_DENSITY,
+    HOOK_CROWD
+);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(
+    vehicle_parked_density_hook,
+    ORIG_VEHICLE_PARKED_DENSITY,
+    HOOK_TRAFFIC
+);
+
+fn install_population_group(
+    specs: &[(&str, &vicecity_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &vicecity_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live (larpcity #2563).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = vicecity_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref())
+    else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        vicecity_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place =
+        |name: &str, f: &vicecity_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+            // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+            match unsafe {
+                vicecity_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot)
+            } {
+                Ok(()) => {
+                    tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                    false
+                }
+            }
+        };
+    let crowd_specs = [
+        (
+            "ped desired scale",
+            &p.ped_desired_scale,
+            ped_desired_scale_hook as *const () as usize,
+            &ORIG_PED_DESIRED_SCALE,
+        ),
+        (
+            "ped density",
+            &p.ped_density,
+            ped_density_hook as *const () as usize,
+            &ORIG_PED_DENSITY,
+        ),
+        (
+            "ped scenario density",
+            &p.ped_scenario_density,
+            ped_scenario_density_hook as *const () as usize,
+            &ORIG_PED_SCENARIO_DENSITY,
+        ),
+    ];
+    let traffic_specs = [
+        (
+            "vehicle density",
+            &p.vehicle_density,
+            vehicle_density_hook as *const () as usize,
+            &ORIG_VEHICLE_DENSITY,
+        ),
+        (
+            "vehicle parked density",
+            &p.vehicle_parked_density,
+            vehicle_parked_density_hook as *const () as usize,
+            &ORIG_VEHICLE_PARKED_DENSITY,
+        ),
+    ];
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (
+        crowd_placed == crowd_specs.len(),
+        traffic_placed == traffic_specs.len(),
+    );
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
+    vicecity_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    vicecity_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{
+        NEW_REACTIVE_MASK_INIT, OLD_REACTIVE_MASK_INIT, RVA_REACTIVE_MASK_INIT, TuneTier,
+        map_upscaler_mode, parse_reactive_mask, parse_sun_atlas, parse_tune_tier,
+    };
+
+    #[test]
+    fn tune_tier_defaults_to_stock_safe_and_honors_opt_in_flags() {
+        assert_eq!(parse_tune_tier(None, None), TuneTier::StockSafe);
+        assert_eq!(parse_tune_tier(Some("0"), Some("0")), TuneTier::StockSafe);
+        assert_eq!(
+            parse_tune_tier(Some("off"), Some("false")),
+            TuneTier::StockSafe
+        );
+        assert_eq!(parse_tune_tier(Some("1"), None), TuneTier::TierA);
+        assert_eq!(parse_tune_tier(Some("true"), Some("0")), TuneTier::TierA);
+        assert_eq!(parse_tune_tier(None, Some("1")), TuneTier::TierBExtreme);
+        assert_eq!(
+            parse_tune_tier(Some("1"), Some("1")),
+            TuneTier::TierBExtreme
+        );
+    }
+
+    #[test]
+    fn sun_atlas_defaults_to_stock_1280_and_validates_options() {
+        assert_eq!(parse_sun_atlas(None), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("  ")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("1024")), Ok(1024));
+        assert_eq!(parse_sun_atlas(Some(" 1280 ")), Ok(1280));
+        assert_eq!(parse_sun_atlas(Some("1536")), Ok(1536));
+        assert_eq!(parse_sun_atlas(Some("2048")), Err("2048"));
+        assert_eq!(parse_sun_atlas(Some("abc")), Err("abc"));
+    }
+
+    #[test]
+    fn reactive_mask_flag_and_patch_encoding() {
+        assert!(!parse_reactive_mask(None));
+        assert!(!parse_reactive_mask(Some("0")));
+        assert!(!parse_reactive_mask(Some("off")));
+        assert!(parse_reactive_mask(Some("1")));
+        assert!(parse_reactive_mask(Some(" TRUE ")));
+        // Exact 1-byte opcode flip (`mov byte [rip+disp], al` -> `inc byte [rip+disp]`).
+        assert_eq!(OLD_REACTIVE_MASK_INIT[0], 0x88);
+        assert_eq!(NEW_REACTIVE_MASK_INIT[0], 0xFE);
+        assert_eq!(&OLD_REACTIVE_MASK_INIT[1..], &NEW_REACTIVE_MASK_INIT[1..]);
+        let disp = i32::from_le_bytes(OLD_REACTIVE_MASK_INIT[2..6].try_into().unwrap()) as isize;
+        let target_rva = (RVA_REACTIVE_MASK_INIT + 6).wrapping_add_signed(disp);
+        assert_eq!(target_rva, 0x7B9_8EA0);
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

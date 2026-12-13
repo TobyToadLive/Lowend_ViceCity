@@ -45,10 +45,12 @@ const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 71] = [
     "VICECITY_PRELOAD",
     "VICECITY_KEEP_GRAPHICS_PIPELINES",
     "VICECITY_KEEP_DRAWN_PIPELINES",
@@ -58,15 +60,97 @@ const RUNTIME_ONLY: [&str; 15] = [
     "VICECITY_PIPELINE_WAIT_MS",
     "VICECITY_PIPELINE_HOLD_PRIORITY",
     "VICECITY_PIPELINE_BLOBS_MEMORY_MB",
+    "VICECITY_CATALOG_MMAP",
     "VICECITY_WORKER_STACK_MB",
     "VICECITY_LOG",
     "VICECITY_CARD_TIMES",
+    "VICECITY_SHADER_NAMES",
+    "VICECITY_PRESENT_QUEUE",
+    "VICECITY_CORES",
+    "VICECITY_COMMITTED_RT_PLACED_TEST",
+    "VICECITY_REFLEX",
+    "VICECITY_CLZERO_PATCH",
+    "VICECITY_PONGO_RT_TUNE",
+    "VICECITY_TIER_A_TUNE",
+    "VICECITY_EXTREME_TUNE",
+    "VICECITY_ALPHA_TRANS_LOW",
+    "VICECITY_VOL_RAYMARCH_LOW",
+    "VICECITY_BARRIER_NO_COPY_SYNC",
+    "VICECITY_CLEAR_POOLED_RT",
+    "VICECITY_FORCE_AF",
+    "VICECITY_REACTIVE_MASK",
+    "VICECITY_SUN_ATLAS",
+    "VICECITY_RT_TLAS_FAST_TRACE",
+    "VICECITY_DRIVER_CACHE_QUIET",
+    "VICECITY_TILED_STRICT_ALIAS",
+    "VICECITY_UI_HALF",
+    "VICECITY_ASYNC_RESIDENT",
+    "VICECITY_SUBMIT_AHEAD",
+    "VICECITY_INFLATE_CACHE_MB",
+    "VICECITY_INFLATE_STATS",
     "VICECITY_TRACY_FINE",
     "VICECITY_TRACY_WAIT",
     "VICECITY_WARM_MANIFEST",
+    // Pure presentation/FG/upscaler/input/dstorage/RAM-trim knobs verified
+    // unreferenced by `vicecity-shader`, `shader_cache`, `shader_replace`, or
+    // `pipeline` blob keys — switching Native <-> FG2x or FPS cap never
+    // invalidates `warm-manifest-v1.bin`.
+    "VICECITY_SHED_DXIL",
+    "VICECITY_FRAME_GENERATION",
+    "VICECITY_FRAME_GENERATOR",
+    "VICECITY_FRAME_RATE",
+    "VICECITY_FG_FENCE_CAP",
+    "VICECITY_MFG_UNLOCKER",
+    "VICECITY_UPSCALER",
+    "VICECITY_UPSCALER_SCALE",
+    "VICECITY_DLSS_PRESET",
+    "VICECITY_SHARPENING",
+    "VICECITY_DISPLAY_MODE",
+    "VICECITY_BORDERLESS_EXACT",
+    "VICECITY_NO_TEARING",
+    "VICECITY_RESOLUTION",
+    "VICECITY_SEND_AS_PREPARED",
+    "VICECITY_PROMPTS",
+    "VICECITY_DUALSENSE",
+    "VICECITY_DS_TRIGGERS",
+    "VICECITY_DS_HAPTICS",
+    "VICECITY_TITLE_WATCHDOG",
+    "VICECITY_XMA_PRIORITY",
+    "VICECITY_DSTORAGE_CACHE_GB",
+    "VICECITY_DSTORAGE_WORKERS",
+    "VICECITY_DSTORAGE_STAGING_MB",
+    "VICECITY_MIPS_READ_POOL",
+    "VICECITY_UPLOAD_ARENA_SHARED",
+    "VICECITY_UPLOAD_ARENA_AHEAD",
+    "VICECITY_UPLOAD_HEAP_RETAIN",
+    "VICECITY_HEAP_GROW_ONE",
+    "VICECITY_TEXTURE_ALLOC_INFO_CACHE",
+    "VICECITY_TEXHEAP_FAST_SEARCH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["VICECITY_PRELOAD_", "VICECITY_LOG_"];
+/// Nor do these folders and files, which say where vicecity keeps or finds
+/// things outside the title's pipelines: its data, the blobs' folder (which
+/// is in the identity as the folder itself), captures, the input script,
+/// controls, and the upscaler, frame generation and pad libraries. Moving
+/// one, or only quoting it differently, changed the hash and kept no
+/// manifest before (the paths themselves are still read by their own code,
+/// with its own rules). Not
+/// `VICECITY_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// `VICECITY_GAME_DIR`, the title itself.
+const PLACES: [&str; 11] = [
+    "VICECITY_DATA_DIR",
+    "VICECITY_CACHE_DIR",
+    "VICECITY_CAPTURE",
+    "VICECITY_INPUT_SCRIPT",
+    "VICECITY_CONTROLS_INI",
+    "VICECITY_DLSS_PATH",
+    "VICECITY_FSR_PATH",
+    "VICECITY_DITTOSR_PATH",
+    "VICECITY_STREAMLINE_DIR",
+    "VICECITY_SDL_PATH",
+    "VICECITY_MFG_UNLOCKER_DLL",
+];
 
 /// `VICECITY_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +251,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -195,6 +279,14 @@ pub(crate) fn load() {
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
+        );
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
         );
     } else {
         tracing::debug!(
@@ -394,7 +486,7 @@ struct Parts {
     /// pipeline and every other compiled part.
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
+    /// are in [`Parts::exe`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -470,18 +562,26 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, as the shader cache's identity
 /// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`vicecity_shader::sources`), its own source, the package version,
+/// sources (`vicecity_shader::sources`), its own source,
 /// the loop limit (`vicecity_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
+/// (`host_uses_wave32`), the host's float lowering mode
+/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// every switch a translation reads
 /// (`vicecity_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
+/// file are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
+    translation_settings_for(vicecity_shader::emit::host_float_bits())
+}
+
+/// [`translation_settings`], with the host's float bits given so a test can
+/// prove they change the identity.
+fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&vicecity_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -490,7 +590,11 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&vicecity_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&vicecity_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(vicecity_shader::emit::host_uses_wave32())]);
+    // `VICECITY_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
+    // under another mode must not be reused.
+    hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(vicecity_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(vicecity_shader::emit::host_uses_native_f16())]);
     hash.update(&vicecity_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(vicecity_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in vicecity_shader::SWITCHES {
@@ -565,6 +669,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("VICECITY_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES
             .iter()
             .any(|prefix| key.starts_with(prefix))
@@ -605,6 +710,18 @@ mod tests {
             ],
             env: vec![(b"VICECITY_X".to_vec(), b"1".to_vec())],
         }
+    }
+
+    #[test]
+    fn a_host_float_mode_changes_the_translation_identity() {
+        // `shader_cache::build` hashes the same bits; a warm entry made under
+        // one mode must not be reused under another.
+        assert_ne!(translation_settings_for(0), translation_settings_for(1));
+        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
+        assert_eq!(
+            translation_settings_for(0b101),
+            translation_settings_for(0b101)
+        );
     }
 
     #[test]
@@ -695,7 +812,15 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("VICECITY_TRACY_FINE", "1"), ("VICECITY_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("VICECITY_TRACY_FINE", "1"),
+            ("VICECITY_TRACY_WAIT", "10"),
+            ("VICECITY_TIER_A_TUNE", "1"),
+            ("VICECITY_FORCE_AF", "16"),
+            ("VICECITY_REACTIVE_MASK", "1"),
+            ("VICECITY_SUN_ATLAS", "1536"),
+            ("VICECITY_RT_TLAS_FAST_TRACE", "1"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env(
                 [(OsString::from(key), OsString::from(value))].into_iter(),
@@ -728,6 +853,43 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+        // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("VICECITY_INPUT_SCRIPT_2")));
+        assert!(affects_blobs(OsStr::new("VICECITY_CAPTURE_WORLD")));
+    }
+
+    /// A run with its data, captures and input script somewhere else (as a
+    /// test harness or a second install does) keeps the manifest.
+    #[test]
+    fn moving_vicecitys_own_folders_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut moved = base.clone();
+        moved.env.extend(blob_env(
+            [
+                ("VICECITY_DATA_DIR", "D:\\runs\\a\\data"),
+                ("VICECITY_CAPTURE", "\"D:\\runs\\a\\cap\""),
+                ("VICECITY_INPUT_SCRIPT", "0:A;3:A"),
+                ("VICECITY_DLSS_PATH", "D:\\dlss"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        // A shader replacement folder still does.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env(
+            [(
+                OsString::from("VICECITY_SHADER_REPLACE"),
+                OsString::from("D:\\r"),
+            )]
+            .into_iter(),
+        ));
+        assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
     fn name(n: u8) -> [u8; 16] {

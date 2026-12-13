@@ -215,22 +215,86 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// The list behind submission `number` of `runs` that copies each texture
-/// read through a readback buffer that their lists wrote (and each asked
-/// for since the last submission) into its buffer (`buffers`), and the
-/// readback objects' ranges they wrote (`readbacks`), leaving each texture
-/// in the layouts it has. Called once the runs' layouts are applied
+/// Prepared readback copies for a submission whose lists have already applied
+/// their post-run texture layouts (`HostList::layouts_submitted`).
+///
+/// Can either be folded directly into an already-open post-submission layer
+/// command list (such as `card_before`'s `check` list, avoiding an extra
+/// command list Reset/Close/ExecuteCommandLists boundary) via [`Self::record_into`]
+/// + [`Self::finish_recorded`], or recorded onto `last`'s own `behind` list via
+/// [`Self::record_on_behind`] when no other post-submission list exists.
+pub(crate) struct Prepared<'a> {
+    last: &'a HostList,
+    kept: Vec<(Arc<buffers::Kept>, Arc<crate::resource::HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+    to: Vec<crate::barriers::Texture>,
+    from: Vec<crate::barriers::Texture>,
+    frame: u64,
+}
+
+impl<'a> Prepared<'a> {
+    /// Records the bracketed texture copies and readback buffer copies onto an
+    /// already-open `DIRECT` command list (`list`).
+    ///
+    /// # Safety
+    /// `list` must be open on a `DIRECT` allocator; `self` must outlive this call
+    /// so every `HostTexture` borrowed by `self.to`/`self.from` stays live.
+    pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList) {
+        // The textures are live (the runs and `self.kept` hold them).
+        crate::barriers::record_textures(list, &self.to);
+        buffers::record(list, &self.kept);
+        crate::barriers::record_textures(list, &self.from);
+        readbacks::record(list, &self.buffer_copies);
+    }
+
+    /// Commits bookkeeping after [`Self::record_into`] has succeeded on a list
+    /// submitted in this submission.
+    pub(crate) fn finish_recorded(self) {
+        readbacks::recorded(self.last, self.buffer_copies, self.frame);
+        buffers::sent(&self.kept, self.frame);
+        if !self.kept.is_empty() {
+            self.last.defer_texture_backs(
+                self.kept
+                    .into_iter()
+                    .map(|(k, _)| Back(k, self.frame))
+                    .collect(),
+            );
+        }
+    }
+
+    /// Fallback path when no other post-submission list (such as `card_before`'s
+    /// `check` list) is being recorded: opens `last.behind`, records the copies,
+    /// closes it, and commits bookkeeping.
+    pub(crate) fn record_on_behind(self) -> Option<ID3D12CommandList> {
+        let list = self.last.record_behind(|list| {
+            self.record_into(list);
+        });
+        let Some(list) = list else {
+            buffers::not_recorded(&self.kept);
+            readbacks::not_recorded(&self.buffer_copies);
+            return None;
+        };
+        self.finish_recorded();
+        Some(list)
+    }
+}
+
+/// Prepares the copies behind submission `number` of `runs` that copy each
+/// texture read through a readback buffer that their lists wrote (and each
+/// asked for since the last submission) into its buffer (`buffers`), and the
+/// readback objects' ranges they wrote (`readbacks`), leaving each texture in
+/// the layouts it has. Called once the runs' layouts are applied
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
-/// layouts are those the runs leave it in. The textures it takes to the
-/// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
-pub(crate) fn behind(
+/// layouts are those the runs leave it in. The textures it takes to the copy
+/// layout and back go into `moved` (by host copy), for the order between the
+/// host queues.
+pub(crate) fn prepare<'a>(
     host: &Host,
-    runs: &[&HostList],
+    runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+) -> Option<Prepared<'a>> {
+    let last = *runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
@@ -256,24 +320,24 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
-    });
-    let Some(list) = list else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return None;
-    };
-    readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
-    }
-    Some(list)
+    Some(Prepared {
+        last,
+        kept,
+        buffer_copies,
+        to,
+        from,
+        frame,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn behind(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    moved: &mut Vec<usize>,
+) -> Option<ID3D12CommandList> {
+    prepare(host, runs, number, moved)?.record_on_behind()
 }
 
 /// The copies into textures' readback buffers of a submission that has

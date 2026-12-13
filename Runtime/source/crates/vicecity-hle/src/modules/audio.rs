@@ -1272,6 +1272,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("vicecity XMA decoder".into())
                 .spawn(move || {
+                    crate::modules::placement::slow_thread();
                     #[cfg(windows)]
                     if priority != 0 {
                         use windows_sys::Win32::System::Threading::{

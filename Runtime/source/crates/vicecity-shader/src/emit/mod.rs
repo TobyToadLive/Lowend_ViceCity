@@ -103,6 +103,7 @@ mod bitcode;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
+pub mod sites;
 mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -113,7 +114,6 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
-pub mod sites;
 mod threading;
 pub mod validator;
 mod wave;
@@ -122,16 +122,17 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
-pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
+pub use lower::{
+    host_float_bits, host_native_f16_override, host_nvidia, host_uses_native_f16, host_uses_wave32,
+    ieee_mul, memory_fast_fault, parse_host_native_f16_env, resolve_host_native_f16,
+    set_host_max_wave, set_host_nvidia, set_host_uses_native_f16,
+};
+pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE,
-    SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
-    view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, USER_DATA_SPACE, USER_DIRECT_SHIFTS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -142,7 +143,7 @@ static HOST_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// host queries run with every ray reporting a miss (no structure is traced): what they
 /// write is lit without ray-traced shadows or bounce, where dropping them left it black.
 /// (Their own walks are no way out: a Turing card without RT refuses those pipelines.)
-/// Call before any program is translated.
+/// Call before any program is translated. (ViceCity's own, for a GTX 16-series card; AMER has none.)
 pub fn set_host_ray_queries(on: bool) {
     HOST_RAY_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -150,6 +151,14 @@ pub fn set_host_ray_queries(on: bool) {
 /// [`set_host_ray_queries`]'s value.
 pub fn host_ray_queries() -> bool {
     HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a host without ray queries gets the query operations of a translation left out (every ray a miss).
+/// Off unless `VICECITY_NO_RT_QUERIES=skip`: with AMER's translator the left-out queries ended in a GPU hang on
+/// a GTX 1650 within a minute (13 Dec 2026), where the replaced programs' own no-ray-query variants run.
+pub fn skip_queries() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !host_ray_queries() && std::env::var("VICECITY_NO_RT_QUERIES").is_ok_and(|v| v.trim() == "skip"))
 }
 
 /// The loop limit without an override: 2^20.
@@ -190,8 +199,7 @@ pub fn loop_limit() -> u32 {
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics")
-            && std::env::var_os("VICECITY_LOOP_REPORT").is_some_and(|v| v != "0")
+        cfg!(feature = "diagnostics") && std::env::var_os("VICECITY_LOOP_REPORT").is_some_and(|v| v != "0")
     })
 }
 
@@ -208,13 +216,39 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it. 128 loop-invariant instructions computed
+///   once, before their loop. 256 eliminates or narrows provably redundant
+///   `v_mul_legacy_f32` zero-guards. 512 coalescing contiguous scalar raw SRV
+///   loads within a block and write-free region. 1024 intra-block backward
+///   elision of dead-when-false masked selects (Wave32).
 ///
 /// Part of the translation: the shader cache keys on it (`vicecity-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(p) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return p;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICECITY_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// `VICECITY_SHADER_OPT`'s value; every pass when it is unset or
@@ -304,14 +338,35 @@ pub struct HostShader {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
+    /// buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The tables' constant views the program reads through a root SRV of
+    /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table's constant view the shader reads only at offsets fixed in its
+/// code, from one fixed place in its table: as root SRV `t<root_slot>` in
+/// [`ROOT_CBV_SPACE`] (no bounds), which the host binds at the view's
+/// constants with at least `end` bytes readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    /// [`SLOT_DIRECT_BASE`] + k.
+    pub root_slot: u8,
+    /// The table's root parameter.
+    pub table_param: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The end of the bytes the shader reads (1..=65536).
+    pub end: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -357,10 +412,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     if let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(
-                by_hash::hash(&c),
-                &format!("translated with its walks: {e}"),
-            ),
+            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
     translate_built(&c, &native, &p)
@@ -372,6 +424,86 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] with every table's constant view read through the lists
+/// ([`SLOT_TABLES`]), none through a root SRV of its own: no
+/// [`HostShader::direct_constants`]. The interface a replacement written for
+/// the translation's (`vicecity-gpu`'s `shader_replace`) reads its views by.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate(container))
+}
+
+/// [`translate`] for a pixel shader specialized to a PSO's live render-target
+/// channel mask (`live_rt_mask`: 4 bits per RT `0..8`). Dead `SV_Target` stores
+/// are omitted before DCE and fully-dead RTs are removed from `OSG1`.
+pub fn translate_ps_pruned(
+    container: &[u8],
+    live_rt_mask: u32,
+    lists: bool,
+) -> Result<HostShader, ShaderError> {
+    let run = || lower::with_live_rt_mask(live_rt_mask, || translate(container));
+    if lists {
+        lower::with_lists(run)
+    } else {
+        run()
+    }
+}
+
+/// [`translate`] for a mesh or vertex shader specialized to the paired pixel
+/// shader's `ISG1` arbitrary (`kind == 0`) rows (`(row, read_abs_mask)` for every
+/// row declared by the PS, or empty for depth-only pipelines).
+pub fn translate_geo_pruned(
+    container: &[u8],
+    live_rows: &[(u32, u8)],
+    lists: bool,
+) -> Result<HostShader, ShaderError> {
+    let run = || lower::with_live_osg_rows(live_rows, || translate(container));
+    if lists {
+        lower::with_lists(run)
+    } else {
+        run()
+    }
+}
+
+/// Parses the `ISG1` (`is_input == true`) or `OSG1` (`is_input == false`) signature
+/// part of a translated DXIL container, returning `(row, dxil_kind, declared_mask, used_mask)`
+/// for every allocated element (`register != u32::MAX`).
+pub fn parse_sig_usage(dxil: &[u8], is_input: bool) -> Vec<(u32, u8, u8, u8)> {
+    use crate::dxbc::u32_at;
+    let Ok(c) = Container::parse(dxil) else {
+        return Vec::new();
+    };
+    let Some(part) = c.part(if is_input { FourCC::ISG1 } else { FourCC::OSG1 }) else {
+        return Vec::new();
+    };
+    let d = part.data;
+    let (Ok(count), Ok(base)) = (u32_at(d, 0), u32_at(d, 4)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let at = base as usize + 32 * i;
+        if at + 28 > d.len() {
+            break;
+        }
+        let Ok(sv) = u32_at(d, at + 12) else { break };
+        let Ok(reg) = u32_at(d, at + 20) else { break };
+        if reg == u32::MAX {
+            continue;
+        }
+        let mask = d[at + 24] & 0xF;
+        let rw = d[at + 25] & 0xF;
+        let kind = match sv {
+            0 => 0,   // arbitrary varying
+            1 => 3,   // SV_Position
+            64 => 16, // SV_Target
+            _ => 1,   // other system value
+        };
+        let used = if is_input { rw & mask } else { (!rw) & mask };
+        out.push((reg, kind, mask, used));
+    }
+    out
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -387,9 +519,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let mut position = outputs
         .into_iter()
         .find(|e| e.kind == 3)
-        .ok_or(ShaderError::Malformed(
-            "a first stage that writes no position",
-        ))?;
+        .ok_or(ShaderError::Malformed("a first stage that writes no position"))?;
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
@@ -398,26 +528,14 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let h = s.user_data_handle();
     s.user_data = 1;
     let row = s.m.i32(0);
-    let r = s.op(
-        b,
-        "cbufferLoadLegacy.i32",
-        bitcode::Attr::ReadOnly,
-        s.t.cbuf_ret,
-        59,
-        &[h, row],
-    );
+    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData {
-            index: 0,
-            slot: 0,
-            root: RootType::Other(USER_QUAD_MASK),
-            dword: 0,
-        }],
+        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -428,6 +546,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -458,18 +577,13 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted()
-        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
-fn translate_built(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-) -> Result<HostShader, ShaderError> {
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -507,18 +621,12 @@ pub fn live_quads_lowered() -> [u32; 2] {
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
 pub fn live_quad_kills(container: &[u8]) -> usize {
-    let Ok(c) = Container::parse(container) else {
-        return 0;
-    };
-    let Ok(native) = translated_program(&c) else {
-        return 0;
-    };
+    let Ok(c) = Container::parse(container) else { return 0 };
+    let Ok(native) = translated_program(&c) else { return 0 };
     if native.stage != HwStage::Ps {
         return 0;
     }
-    let Ok(p) = crate::spill::build(&native) else {
-        return 0;
-    };
+    let Ok(p) = crate::spill::build(&native) else { return 0 };
     let sources = structure::live_quad_sources(&p);
     let read: std::collections::HashSet<_> = p
         .blocks
@@ -531,11 +639,7 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
         .iter()
         .flat_map(|b| &b.insts)
         .filter(|i| i.write(ir::Reg::Scc).is_some_and(|s| read.contains(&s)))
-        .filter(|i| {
-            i.writes
-                .iter()
-                .any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v))
-        })
+        .filter(|i| i.writes.iter().any(|&(r, v)| matches!(r, ir::Reg::S(_)) && sources.contains(&v)))
         .count()
 }
 
@@ -543,24 +647,14 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
 /// [pixel reads within a quad, compute samples with implicit derivatives, `ds_bpermute_b32` in a
 /// compute wave of 64] ([`lower::lane_reads`]). Zeros for a program that does not build.
 pub fn lane_reads(container: &[u8]) -> [usize; 3] {
-    let Ok(c) = Container::parse(container) else {
-        return [0; 3];
-    };
-    let Ok(native) = translated_program(&c) else {
-        return [0; 3];
-    };
-    let Ok(p) = crate::spill::build(&native) else {
-        return [0; 3];
-    };
+    let Ok(c) = Container::parse(container) else { return [0; 3] };
+    let Ok(native) = translated_program(&c) else { return [0; 3] };
+    let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
 /// [`translate_built`] of one structurisation.
-fn translate_structured(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-) -> Result<HostShader, ShaderError> {
+fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -688,10 +782,7 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [
-            form(ir::without_early_outs(p)),
-            form(ir::without_skips(p, false)),
-        ];
+        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
@@ -761,8 +852,7 @@ fn emit_forms(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local =
-                        lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -1014,15 +1104,10 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
-fn lane_pairs(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
-    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
-        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
-        .collect();
+    let wide: std::collections::HashSet<usize> =
+        (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
@@ -1041,15 +1126,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+    let sig = |fourcc, native_f16: bool| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
-            Some(part) => signature(part.data),
+            Some(part) => signature_with(part.data, native_f16),
             None => Ok(Vec::new()),
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
+    let f16_io = host_uses_native_f16();
+    // Stage-symmetric native f16 varyings (kind==0 && raw==6 ONLY):
+    // VS/MS OSG1 + PS ISG1 (never VS ISG1, SV_Position, SV_Target, or PSG1).
+    let mut inputs = sig(FourCC::ISG1, pixel && f16_io)?;
+    let mut outputs = sig(FourCC::OSG1, !pixel && f16_io)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -1072,7 +1160,7 @@ fn emit_program(
             (13, _) => 1,
             // Until a read says which mode (`lower`).
             (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         });
@@ -1089,7 +1177,7 @@ fn emit_program(
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
+    let mut prims = sig(FourCC::PSG1, false)?;
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
@@ -1150,6 +1238,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Ok((shader, wave_size))
 }
@@ -1172,9 +1261,7 @@ fn psv_interps(
     pos += 4;
     if res_cnt > 0 {
         let res_sz = u32_at(d, pos).ok()? as usize;
-        pos = pos
-            .checked_add(4)?
-            .checked_add(res_cnt.checked_mul(res_sz)?)?;
+        pos = pos.checked_add(4)?.checked_add(res_cnt.checked_mul(res_sz)?)?;
     }
     let str_len = u32_at(d, pos).ok()? as usize;
     pos = pos.checked_add(4)?.checked_add(str_len)?;
@@ -1207,8 +1294,17 @@ fn psv_interps(
     Some(out)
 }
 
-/// The rows of an `ISG1`/`OSG1` part.
+/// The rows of an `ISG1`/`OSG1` part (widening 16-bit elements to 32-bit).
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    signature_with(part, false)
+}
+
+/// The rows of an `ISG1`/`OSG1` part; when `native_f16` is true, arbitrary
+/// `float16` elements (`kind == 0 && raw == 6`) keep native `comp = 8`.
+pub(super) fn signature_with(
+    part: &[u8],
+    native_f16: bool,
+) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
@@ -1269,6 +1365,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         let comp = match (kind, raw) {
             // DXIL declares the front face a uint (the validator insists).
             (13, _) => 5,
+            (0, 6) if native_f16 => 8,
             (_, 1 | 4) => 5,
             (_, 2 | 5) => 4,
             (_, 3 | 6) => 9,

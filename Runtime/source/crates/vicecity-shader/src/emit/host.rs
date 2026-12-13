@@ -25,7 +25,7 @@ pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
     match c.part(fourcc) {
-        Some(p) => super::signature(p.data).map_err(|e| e.to_string()),
+        Some(p) => super::signature_with(p.data, true).map_err(|e| e.to_string()),
         None => Ok(Vec::new()),
     }
 }
@@ -89,18 +89,33 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // Prefer high-performance discrete GPU (e.g. RTX 4050 on Optimus laptops)
+                // instead of Adapter 0 (integrated GPU), falling back to default if unavailable.
+                let hp_adapter: Option<IDXGIAdapter1> =
+                    CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+                        .ok()
+                        .and_then(|f6| {
+                            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                0,
+                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                            )
+                            .ok()
+                        });
+                if let Some(ref adapter) = hp_adapter {
+                    D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                        .map_err(err)?;
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
                 if let Some(made) = &device {
                     let factory: IDXGIFactory4 =
                         CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) =
-                        factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                         && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0
-                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                     {
                         return Err("the default device is the software adapter".to_owned());
                     }
@@ -235,8 +250,7 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            let root: ID3D12RootSignature =
-                self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
             Ok(root)
         }
     }
@@ -287,10 +301,7 @@ impl Host {
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut len).is_ok() {
                     let m = &*message;
-                    let bytes = std::slice::from_raw_parts(
-                        m.pDescription,
-                        m.DescriptionByteLength.saturating_sub(1),
-                    );
+                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
                     text.push_str(" | ");
                     text.push_str(&String::from_utf8_lossy(bytes));
                 }
@@ -553,12 +564,17 @@ pub fn stub_ps() -> HostShader {
 }
 
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
-    use super::bitcode::{Attr, Term};
+    use super::bitcode::{Attr, Cast, Term};
     let mut s = super::shader::Shader::new(pixel);
     let b = s.entry;
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if e.comp == 9 {
+            let (suffix, zero) = if e.comp == 8 {
+                s.flags |= super::shader::flags::NATIVE_LOW_PRECISION;
+                let h = s.m.half();
+                let z = s.m.f32(0);
+                (".f16", s.m.cast(b, Cast::FpTrunc, z, h))
+            } else if e.comp == 9 {
                 (".f32", s.m.f32(0))
             } else {
                 (".i32", s.m.i32(0))
@@ -601,5 +617,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     }
 }

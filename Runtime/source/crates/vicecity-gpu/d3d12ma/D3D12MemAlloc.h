@@ -1013,6 +1013,16 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    // vicecity: allocate inside this pool from a non-empty block other than
+    // `excludeHeap` whose currently allocated bytes are at least
+    // `minTakenBytes`, scanning fullest-first without creating a new block.
+    HRESULT AllocateDenser(
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** ppAllocation);
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

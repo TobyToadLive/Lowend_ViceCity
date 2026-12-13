@@ -53,7 +53,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
+    // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
+    // 16-byte DRAW expansion.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -102,6 +104,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedMax(budget[8], given.x, was);
         }
         eff_count = 0;
+    }
+    // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
+    // rectangle-list indirect argument expansion (3 vertices/rect -> 6
+    // triangle-list vertices/rect). No budget atomics or group sync.
+    if ((has_count & 48u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint vcount = (src_args[src_at] / 3u) * 6u;
+            uint icount = src_args[src_at + 1u];
+            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            if ((has_count & 32u) != 0) {
+                uint dst_at = id.x * 4u;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 4u];
+            } else {
+                uint dst_at = id.x * stride_words;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 3u];
+                for (uint off = 4u; off < stride_words; off += 1u) {
+                    dst_args[dst_at + off] = src_args[src_at + off];
+                }
+            }
+        }
+        return;
     }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
@@ -479,6 +513,47 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Zero-GS `TOPO(19)` indirect `DRAW` expansion (`3 -> 6` vertices per rect).
+const RECT_EXPAND_DRAW: u32 = 16;
+/// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
+const RECT_EXPAND_INDEXED: u32 = 32;
+
+/// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
+/// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
+/// rectangle, 2 triangles).
+pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
+    (count / 3).saturating_mul(6)
+}
+
+/// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
+/// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
+/// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
+/// buffer, byte offset, and resulting `DRAW` record stride.
+pub(crate) fn expand_rect_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    kind: u32,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    let (how, dst_stride) = match kind {
+        0 => (RECT_EXPAND_DRAW, stride),
+        1 => (RECT_EXPAND_INDEXED, 16),
+        _ => return None,
+    };
+    let spec = (kind, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1, dst_stride));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how)
+        .then_some((dst, at, dst_stride))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -502,21 +577,26 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
+/// The programs whose indirect dispatches can pass [`PART`] groups in x
+/// purely from scene content (independent of render resolution): always
+/// executed in parts ([`bound_split`]). By hash, in order.
+const OVER_CONTENT: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+];
+
+/// The programs whose indirect dispatches can pass [`PART`] groups in x
+/// only at render resolutions above 1920x1080 (at <= 1920x1080 their max
+/// group count is <= 65,280 < 65,535). By hash, in order.
+const OVER_SCREEN: &[&str] = &[
+    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p (32,400 at 1080p)
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p (<= 64,800 at 1080p)
+    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p (32,400 at 1080p)
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p (32,400 at 1080p)
+    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p (<= 64,800 at 1080p)
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p (32,400 at 1080p)
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
@@ -609,10 +689,18 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program except [`OVER_CONTENT`], plus [`OVER_SCREEN`]
+/// only when the output size can exceed 1920x1080.
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    bounded_for(hash, crate::output_mode::at_most_1080p())
+}
+
+fn bounded_for(hash: &str, at_most_1080p: bool) -> Option<Bound> {
+    if OVER_CONTENT.binary_search(&hash).is_ok() {
         return None;
+    }
+    if OVER_SCREEN.binary_search(&hash).is_ok() {
+        return at_most_1080p.then_some(Bound::Screen);
     }
     Some(
         BOUNDED
@@ -1183,5 +1271,27 @@ mod clamp_shader_tests {
             );
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
+    }
+
+    #[test]
+    fn expand_rect_vertices_scales_three_to_six() {
+        assert_eq!(super::expand_rect_vertices(0), 0);
+        assert_eq!(super::expand_rect_vertices(1), 0);
+        assert_eq!(super::expand_rect_vertices(2), 0);
+        assert_eq!(super::expand_rect_vertices(3), 6);
+        assert_eq!(super::expand_rect_vertices(6), 12);
+        assert_eq!(super::expand_rect_vertices(9), 18);
+        assert_eq!(super::expand_rect_vertices(300), 600);
+        assert_eq!(super::expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn validate_layout_accepts_draw_and_indexed_rect_expand() {
+        assert_eq!(super::validate_layout((0, 16, 4), 0, None), Some(64));
+        assert_eq!(super::validate_layout((1, 20, 4), 4, Some(8)), Some(80));
+        assert_eq!(super::validate_layout((0, 12, 1), 0, None), None);
+        assert_eq!(super::validate_layout((1, 16, 1), 0, None), None);
+        assert_eq!(super::validate_layout((0, 16, 1), 2, None), None);
+        assert_eq!(super::validate_layout((0, 16, 1), 0, Some(2)), None);
     }
 }

@@ -208,7 +208,6 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x77 => "F8",
         0x78 => "F9",
         0x79 => "F10",
-        0xC0 => "~",
         0x7A => "F11",
         0x7B => "F12",
         b'0'..=b'9' => {

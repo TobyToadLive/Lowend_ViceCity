@@ -367,7 +367,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -536,6 +536,9 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -547,6 +550,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -616,22 +620,44 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
+/// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
+/// which is `1 << 22`, so `1..=SHAPES` fits in 23 bits). The top 9 bits store
+/// a hash tag so linear-probe collisions reject in 1 cycle without chasing
+/// [`SHAPE_PAGES`].
+const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
+const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
+
+#[inline(always)]
+fn shape_tag(h: u64) -> u32 {
+    ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
+}
+
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
-        match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
-            0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
         }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize) == Some(shape) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Sets of a thread's 2-way [`SHAPE_NUMBERS`] cache (4096 sets × 2 ways = 8192 entries).
+const SHAPE_NUMBERS_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -651,11 +677,19 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone)]
+struct CachedShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, 2-way set-associative
+    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
+    /// slashes conflict misses and avoids full tuple compares on mismatch.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -665,10 +699,24 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        let ways = kept.get_mut(set)?;
+        if let Some(c) = &ways[0]
+            && c.hash == h
+            && c.shape == shape
+        {
+            return Some(c.number);
+        }
+        if let Some(c) = &ways[1]
+            && c.hash == h
+            && c.shape == shape
+        {
+            let number = c.number;
+            ways.swap(0, 1);
+            return Some(number);
+        }
+        None
     });
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
@@ -692,9 +740,15 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
         }
-        kept[at] = Some((shape, n));
+        let ways = &mut kept[set];
+        ways[1] = ways[0].take();
+        ways[0] = Some(CachedShape {
+            hash: h,
+            number: n,
+            shape,
+        });
     });
     Some(n)
 }
@@ -952,7 +1006,10 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(
+            shape_tag(h) | (at as u32 + 1),
+            std::sync::atomic::Ordering::Release,
+        );
         Some(at as u32)
     }
 
@@ -964,25 +1021,56 @@ impl Views {
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
     /// without a resource (0: all).
+    ///
+    /// Past the cap the oldest entry goes, unless the title asked for its
+    /// view again since it was queued: that one is queued again (a second
+    /// chance) and the next oldest is looked at. Evicting by creation alone
+    /// dropped a view the title was still using, as on a drive back into
+    /// an area seen before, whose slots then read as no view (#3237). The
+    /// cap, and so the memory, stay as they were; each entry is passed over
+    /// at most once for each time it is asked for again.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless =
             view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                tell_once(1, || {
-                    format!("views' table: entries without a resource reached their cap ({cap})")
-                });
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        if self.asked_again.len() <= i / 64 {
+            self.asked_again.resize(i / 64 + 1, 0);
+        }
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            self.asked_again[i / 64] |= bit;
+            return words;
+        }
+        self.asked_again[i / 64] &= !bit;
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            tell_once(1, || {
+                format!("views' table: entries without a resource reached their cap ({cap})")
+            });
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self
+                .list
+                .get(i as usize)
+                .is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again[word] & bit != 0 {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
                 self.free_ownerless(i, generation);
             }
-            FILL[1].store(
-                self.ownerless.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
         }
+        self.ownerless.push_back((words[0], words[1]));
+        FILL[1].store(
+            self.ownerless.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         words
     }
 
@@ -1088,6 +1176,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
+            + views.asked_again.capacity() as u64 * 8
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1302,6 +1391,8 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // A view made straight into a persistent table in a rewrite.
+    crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1500,8 +1591,13 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+/// the asker is told that it does not have them all, and the pass looks at
+/// every buffer slot of the heap. A streaming burst (aiming, #3919:
+/// 14,000-16,000 streamed buffers made a frame, 34,000-42,000 views) can
+/// end more than the 16,384 the log kept when the title lets the buffers
+/// it streamed before go. 262,144 holds such a frame several times over;
+/// at 16 bytes an entry the log holds 4 MiB once full.
+const ENDED_LOG: usize = 1 << 18;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1515,18 +1611,45 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
+    ended_from(
+        &ENDED.lock().unwrap_or_else(|e| e.into_inner()),
+        after,
+        upto,
+    )
+}
+
+/// [`ended_in`] of `log`. Sequence counts are contiguous from `log.front()`,
+/// so the requested `(after, upto]` window is indexed directly rather than
+/// scanning newer entries that landed after `upto`.
+fn ended_from(
+    log: &std::collections::VecDeque<(u64, u32)>,
+    after: u64,
+    upto: u64,
+) -> Option<Vec<u32>> {
+    if upto <= after {
+        return Some(Vec::new());
+    }
+    let first = log.front()?.0;
+    if first > after + 1 {
         return None;
     }
-    Some(
-        log.iter()
-            .rev()
-            .skip_while(|e| e.0 > upto)
-            .take_while(|e| e.0 > after)
-            .map(|e| e.1)
-            .collect(),
-    )
+    let start = usize::try_from(after + 1 - first)
+        .unwrap_or(log.len())
+        .min(log.len());
+    let end = usize::try_from(upto.saturating_sub(first).saturating_add(1))
+        .unwrap_or(log.len())
+        .min(log.len());
+    debug_assert!(start == end || (log[start].0 == after + 1 && log[end - 1].0 <= upto));
+    Some(log.range(start..end).rev().map(|e| e.1).collect())
+}
+
+/// Adds `ended` (count after it, entry) to `log`, which keeps the last
+/// [`ENDED_LOG`].
+fn log_ended(log: &mut std::collections::VecDeque<(u64, u32)>, ended: (u64, u32)) {
+    if log.len() == ENDED_LOG {
+        log.pop_front();
+    }
+    log.push_back(ended);
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1552,31 +1675,42 @@ pub(crate) fn forget(resource: usize) {
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let mut forgotten: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+    {
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            views.index.remove(&view);
+            // (Below the bits that say a record is no table entry.)
+            views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            views.free.push(i);
+            // (The count is given under the log's lock: the log's are in order.)
+            log_ended(
+                &mut ended,
+                (
+                    ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                    i,
+                ),
+            );
+            // Under the lock: a staged view made of the entry after this asks
+            // for its generation and finds the new one.
+            stage::forgot(i, generation);
+            forgotten.push((i, generation));
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((
-            ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
-            i,
-        ));
-        // Under the lock: a staged view made of the entry after this asks
-        // for its generation and finds the new one.
-        stage::forgot(i, generation);
+    }
+    // Drop `VIEWS` before acquiring `Entry::kept` (strict lock order:
+    // `Entry::kept -> VIEWS` in `take_kept`, never `VIEWS -> Entry::kept`),
+    // then immediately retire pinned `Arc<Kept>` references (#4831).
+    drop(views);
+    if !forgotten.is_empty() {
+        stage::release_forgotten(&forgotten);
     }
 }
 
@@ -1770,6 +1904,9 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A persistent table's lock, if this is one's slot in a rewrite, before
+    // the host heap's lock below, not under it.
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1869,6 +2006,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        // Before the first slot changes (`crate::list::thin`).
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
@@ -2042,7 +2183,51 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+    use super::{
+        ENDED_LOG, SHAPES, View, Views, due, ended_from, fill_text, log_ended,
+        normalize_placed_desc, shape_of,
+    };
+
+    /// A frame of a streaming burst ends more entries than the old log's
+    /// 16,384: the next pass still hears of every one, and the oldest go
+    /// once the log is full (#3919 / PR #4910).
+    #[test]
+    fn ended_log_keeps_a_burst_and_says_when_it_lost_some() {
+        let mut log = std::collections::VecDeque::new();
+        let burst = 3 * (1u64 << 14);
+        for count in 1..=burst {
+            log_ended(&mut log, (count, count as u32));
+        }
+        let all = ended_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!((all[0], all[all.len() - 1]), (burst as u32, 1));
+        assert_eq!(
+            ended_from(&log, burst - 2, burst - 1),
+            Some(vec![(burst - 1) as u32])
+        );
+        let full = ENDED_LOG as u64 + 10;
+        for count in burst + 1..=full {
+            log_ended(&mut log, (count, count as u32));
+        }
+        assert_eq!(log.len(), ENDED_LOG);
+        assert_eq!(ended_from(&log, 9, full), None);
+        assert_eq!(ended_from(&log, 10, full).map(|v| v.len()), Some(ENDED_LOG));
+        assert_eq!(ended_from(&log, 10, 11), Some(vec![11]));
+        assert_eq!(ended_from(&log, 12, 15), Some(vec![15, 14, 13]));
+        let wrap = ENDED_LOG as u64;
+        assert_eq!(
+            ended_from(&log, wrap - 2, wrap + 2),
+            Some(vec![
+                (wrap + 2) as u32,
+                (wrap + 1) as u32,
+                wrap as u32,
+                (wrap - 1) as u32
+            ])
+        );
+        assert_eq!(ended_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(ended_from(&log, 15, 12), Some(Vec::new()));
+        assert_eq!(ended_from(&std::collections::VecDeque::new(), 0, 1), None);
+    }
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
@@ -2071,6 +2256,92 @@ mod tests {
             empty.contains("(0.0%)") && empty.contains("(no cap)"),
             "{empty}"
         );
+    }
+
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+            shapes: 0,
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.contains_key(&ownerless(n))
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        // View 0 is asked for again (the title came back to it); then a
+        // fifth is made: view 1, the oldest not asked for again, goes.
+        v.entry_kept(ownerless(0), 4);
+        v.entry_kept(ownerless(4), 4);
+        assert!(kept(&v, 0), "a view asked for again keeps its entry");
+        assert!(!kept(&v, 1));
+        assert!((2..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn a_second_chance_is_used_up_when_not_asked_for_again() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(0), 4);
+        // Four new views: view 0 is passed over once, then goes in its turn.
+        for n in 4..8 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn every_view_asked_for_again_still_keeps_the_cap() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(4), 4);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((0..5).filter(|&n| kept(&v, n)).count(), 4);
+        // All were passed over once; the oldest of them went.
+        assert!(!kept(&v, 0) && kept(&v, 4));
+    }
+
+    #[test]
+    fn a_freed_entry_made_again_for_another_view_starts_without_a_chance() {
+        let mut v = views();
+        for n in 0..2 {
+            v.entry_kept(ownerless(n), 2);
+        }
+        v.entry_kept(ownerless(1), 2);
+        // View 0 goes; its entry is made again for view 2.
+        v.entry_kept(ownerless(2), 2);
+        assert!(!kept(&v, 0));
+        let [i, _] = v.entry_kept(ownerless(3), 2);
+        // View 1 had a chance (passed over), view 2 had none: view 2 went
+        // now, and view 3 took its freed entry.
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        assert_eq!(v.list[i as usize].0, ownerless(3));
     }
 
     #[test]

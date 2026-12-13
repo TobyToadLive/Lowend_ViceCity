@@ -88,8 +88,21 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
+    Ordering::{self, Relaxed},
+};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Why a [`FreeSignal`] wait ended, from the condvar result: the wait ended
+/// with its predicate false (the generation moved past the starting epoch),
+/// or at the backoff deadline with the predicate still true.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitEnd {
+    Freed,
+    Timeout,
+}
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -165,29 +178,47 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to, 0 for none. Only a 4 GB card's
-/// (a budget under [`crate::cardmem::SMALL_CARD`]) is lowered: to half the
-/// budget, the cap too for a launch that asks for more. The title stops with
-/// a fatal error when it cannot stream what it must (seen at 1114 MB, a
-/// third of such a card's budget), so it is not lowered further; it holds
-/// less else in the card's memory instead (`crate::cardmem::may_place`).
+/// The pool budget to lower the title's to: the launch's own where it asked
+/// for one, else — on a card whose dedicated memory is under 10 GiB — a
+/// third of the smaller of that and the process's current card budget,
+/// else none (the title's stands). The classification is by the adapter's
+/// physical memory, not the process budget (which moves with other
+/// processes and `--card-budget`): a large card under pressure is not a
+/// small card. The title's budgets are sized for a console's memory and
+/// it asks the system nothing, so on an 8 GB card the unasked-for budget
+/// streams past what the card can hold beside the title's other memory
+/// and the layer's own heaps; a third leaves that memory its room while
+/// staying near the 2500 MB the setup guide recommends there.
 ///
-/// A larger card keeps the title's own pool, or the launch's: what its
-/// textures take past the card goes to the PC's memory
-/// (`crate::cardmem::may_grow`). A third of a 6 GB card, as before, had the
-/// title refused tens of millions of loads a minute and showing
-/// low-resolution assets. [`lower_budget`] only ever lowers.
+/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
+/// what it must show in that. It retries the refused loads without end
+/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
+/// which burns the CPU and leaves roads, faces and lights unloaded, and
+/// the run then ends at `vicecity-image+0x2279daa`. The same card at 2200 and
+/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
+/// past its budget by some hundreds of MB, which the system places in the
+/// PC's memory. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    let card = process_budget.min(physical);
-    // By the adapter's memory too: a large card whose budget is low for a
-    // while (other programs, `--card-budget`) is not a small card.
-    let small = physical != 0 && physical < (10 << 30) && card < crate::cardmem::SMALL_CARD;
-    if !small {
+    if asked != 0 {
         return asked;
     }
-    let fit = (card / 2) & !0xFFFF;
-    if asked == 0 { fit } else { asked.min(fit) }
+    if physical == 0 || physical >= (10 << 30) {
+        return 0;
+    }
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
 }
+
+/// The least pool budget [`auto_stream_budget`] lowers the title's to
+/// (a multiple of 64 KiB): 2,880 MiB absorbs Chapter 2's dense working set on
+/// 6 GB GPUs (made safe by DirectSlab + RT/Tile reclamation saving 500+ MiB)
+/// without triggering minute-4→5 pager refusal storms.
+const AUTO_FLOOR: u64 = 2880 << 20;
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -206,8 +237,9 @@ fn budget_from(from: u8) -> &'static str {
 
 /// The budget the launch asked for (`vicecity run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio. A 4 GB card has less asked for it
-/// ([`auto_stream_budget`]).
+/// ratio. Where the launch asked for none and the adapter's dedicated
+/// memory is under 10 GiB, a third of the smaller of that and the
+/// process's card budget is asked for instead ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -226,6 +258,19 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Small streaming categories at or below this threshold (`16 MiB`, upstream
+/// #3895) stay at the title's own budget when [`lower_budget`] lowers the pool
+/// budget so mandatory small categories (e.g. world map) never starve or hang.
+const KEEP_CATEGORY_AT_OR_UNDER: u64 = 16 << 20;
+
+fn scaled_category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= KEEP_CATEGORY_AT_OR_UNDER || own == 0 || asked >= own {
+        category
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 {
@@ -264,13 +309,18 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scaled_category_budget(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    if from == BUDGET_AUTO {
+        let arena = (ARENA[1].load(Relaxed) as u64) & !0xFFFF;
+        ELASTIC_MOST.store(own.min(arena).max(asked), Relaxed);
+        ELASTIC_BASE.store(asked, Relaxed);
+    }
     let mb = |i: usize| {
         categories
             .iter()
@@ -780,20 +830,21 @@ impl State {
     /// Gives back `n` slots from `address` (the title's
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
-    /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    /// emptied goes back, and takes 64 KiB from the title's count. Returns the
+    /// resulting contiguous free slot run on the touched small-page class.
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!(
                 "{what}: {address:#x} is outside the arena; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -814,7 +865,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return FreedSlots::default();
                 }
             }
         }
@@ -826,7 +877,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return FreedSlots::default();
         }
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
@@ -835,7 +886,7 @@ impl State {
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
-            return;
+            return FreedSlots::single(s.gpu, longest_free(s.used).1);
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -846,6 +897,7 @@ impl State {
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
+        FreedSlots::single(s.gpu, MAX_REUSABLE_SLOTS as u32)
     }
 }
 
@@ -857,6 +909,281 @@ impl State {
 unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     // SAFETY: by the contract.
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
+}
+
+/// Maximum contiguous slot run that can fit inside an already-charged small
+/// page. A 16-slot request (`61441` bytes) always needs a fresh 64 KiB page
+/// and therefore waits on [`BUDGET_FREE`] rather than slot releases.
+const MAX_REUSABLE_SLOTS: usize = 15;
+const REFUSAL_KINDS: usize = 1 + 2 * MAX_REUSABLE_SLOTS;
+
+/// Largest contiguous free slot run left in a small page touched by
+/// [`free_map`] or a refused [`alloc_map`] rollback, split by CPU/GPU class.
+#[derive(Clone, Copy, Default)]
+struct FreedSlots {
+    cpu_run: u32,
+    gpu_run: u32,
+}
+
+impl FreedSlots {
+    fn single(gpu: bool, run: u32) -> Self {
+        if gpu {
+            Self {
+                cpu_run: 0,
+                gpu_run: run,
+            }
+        } else {
+            Self {
+                cpu_run: run,
+                gpu_run: 0,
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.cpu_run = self.cpu_run.max(other.cpu_run);
+        self.gpu_run = self.gpu_run.max(other.gpu_run);
+    }
+}
+
+/// Generation and condvar family woken by [`free_map`] (and refused rollback)
+/// after releasing the title's pager lock. Keeping separate signals for budget
+/// headroom and per-class/per-run small-page slot availability stops unrelated
+/// slot churn from waking or resetting budget-refused or other-class retries.
+struct FreeSignal<const N: usize> {
+    generations: [AtomicU64; N],
+    waiters: [AtomicUsize; N],
+    wait: (Mutex<u64>, Condvar),
+}
+
+impl<const N: usize> FreeSignal<N> {
+    const fn new() -> Self {
+        Self {
+            generations: [const { AtomicU64::new(0) }; N],
+            waiters: [const { AtomicUsize::new(0) }; N],
+            wait: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    fn epoch(&self, idx: usize) -> u64 {
+        self.generations[idx].load(Ordering::Acquire)
+    }
+
+    fn notify_up_to(&self, count: usize) {
+        let limit = count.min(N);
+        if limit == 0 {
+            return;
+        }
+        let mut last = 0u64;
+        for g in &self.generations[..limit] {
+            last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        }
+        if self.waiters[..limit]
+            .iter()
+            .any(|w| w.load(Ordering::SeqCst) != 0)
+        {
+            let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = last;
+            self.wait.1.notify_all();
+        }
+    }
+
+    fn wait_timeout_with_hook(
+        &self,
+        idx: usize,
+        epoch: u64,
+        backoff: Duration,
+        on_enter_wait: impl FnOnce(),
+    ) -> WaitEnd {
+        let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        let waiter = WaiterGuard::enter(&self.waiters[idx]);
+        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+            on_enter_wait();
+            let (guard, timed_out) = self
+                .wait
+                .1
+                .wait_timeout_while(guard, backoff, |_| {
+                    self.generations[idx].load(Ordering::Acquire) == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            drop(waiter);
+            drop(guard);
+            if timed_out.timed_out() {
+                WaitEnd::Timeout
+            } else {
+                debug_assert_ne!(self.generations[idx].load(Ordering::Acquire), epoch);
+                WaitEnd::Freed
+            }
+        } else {
+            drop(waiter);
+            drop(guard);
+            WaitEnd::Freed
+        }
+    }
+}
+
+static BUDGET_FREE: FreeSignal<1> = FreeSignal::new();
+static CPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+static GPU_SLOT_FREE: FreeSignal<MAX_REUSABLE_SLOTS> = FreeSignal::new();
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefusalKind {
+    Budget,
+    CpuSlots(u32),
+    GpuSlots(u32),
+}
+
+impl RefusalKind {
+    fn for_failed_chunk(size: u64, gpu: bool) -> Self {
+        if size >= BIG {
+            return Self::Budget;
+        }
+        let slots = slots_for(size);
+        if slots > MAX_REUSABLE_SLOTS as u32 {
+            return Self::Budget;
+        }
+        if gpu {
+            Self::GpuSlots(slots)
+        } else {
+            Self::CpuSlots(slots)
+        }
+    }
+
+    fn slot_index(n: u32) -> usize {
+        (n as usize).saturating_sub(1).min(MAX_REUSABLE_SLOTS - 1)
+    }
+
+    fn spin_index(self) -> usize {
+        match self {
+            Self::Budget => 0,
+            Self::CpuSlots(n) => 1 + Self::slot_index(n),
+            Self::GpuSlots(n) => 1 + MAX_REUSABLE_SLOTS + Self::slot_index(n),
+        }
+    }
+
+    fn epoch(self) -> u64 {
+        match self {
+            Self::Budget => BUDGET_FREE.epoch(0),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+        }
+    }
+
+    fn wait_timeout_with_hook(
+        self,
+        epoch: u64,
+        backoff: Duration,
+        on_enter_wait: impl FnOnce(),
+    ) -> WaitEnd {
+        match self {
+            Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
+            Self::CpuSlots(n) => CPU_SLOT_FREE.wait_timeout_with_hook(
+                Self::slot_index(n),
+                epoch,
+                backoff,
+                on_enter_wait,
+            ),
+            Self::GpuSlots(n) => GPU_SLOT_FREE.wait_timeout_with_hook(
+                Self::slot_index(n),
+                epoch,
+                backoff,
+                on_enter_wait,
+            ),
+        }
+    }
+}
+
+/// Consecutive refusals on one thread without a matching [`free_map`] signal
+/// before parking; short bursts (e.g. probing candidate LOD/mip sizes) return
+/// immediately with zero wait.
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
+    if freed_budget {
+        BUDGET_FREE.notify_up_to(1);
+        CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+    } else {
+        CPU_SLOT_FREE.notify_up_to(freed_slots.cpu_run as usize);
+        GPU_SLOT_FREE.notify_up_to(freed_slots.gpu_run as usize);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::RefCell<[RefusalSpin; REFUSAL_KINDS]> = const {
+        std::cell::RefCell::new([RefusalSpin { epoch: 0, streak: 0 }; REFUSAL_KINDS])
+    };
+    static REFUSAL_SPIN_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reset_refusal_spin() {
+    if REFUSAL_SPIN_ACTIVE.replace(false) {
+        REFUSAL_SPIN.with(|cell| {
+            for spin in cell.borrow_mut().iter_mut() {
+                spin.streak = 0;
+            }
+        });
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted (`g_xmem_pager_lock` contention
+/// and core burn). Must be called AFTER dropping [`Locked`] and [`state()`].
+/// Wakes immediately when [`free_map`] advances the matching signal.
+fn backoff_refusal_with_hook(
+    kind: RefusalKind,
+    backoff: Duration,
+    on_enter_wait: impl FnOnce(),
+) -> Option<WaitEnd> {
+    if backoff.is_zero() {
+        return None;
+    }
+    let epoch = kind.epoch();
+    let idx = kind.spin_index();
+    let should_wait = REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[idx];
+        if spin.streak == 0 || spin.epoch != epoch {
+            spin.epoch = epoch;
+            spin.streak = 1;
+            false
+        } else {
+            spin.streak = spin.streak.saturating_add(1);
+            spin.streak > REFUSAL_SPIN_THRESHOLD
+        }
+    });
+    REFUSAL_SPIN_ACTIVE.set(true);
+    if !should_wait {
+        return None;
+    }
+    Some(kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait))
+}
+
+fn backoff_refusal(kind: RefusalKind) {
+    let _ = backoff_refusal_with_hook(kind, REFUSAL_BACKOFF, || {});
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -891,6 +1218,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        backoff_refusal(RefusalKind::Budget);
         return false;
     }
     let mut g = state();
@@ -915,20 +1244,28 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         done += 1;
     }
     if done < count {
+        let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
+        let used_before = t.used();
+        let mut freed_slots = FreedSlots::default();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                freed_slots.merge(st.unslot(&t, at, slots_for(s), "a refused map's hand-out back"));
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        let freed_budget = t.used() < used_before;
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        notify_freed(freed_budget, freed_slots);
+        backoff_refusal(refusal_kind);
         return false;
     }
     for i in 0..count {
@@ -949,6 +1286,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             .cast::<u64>()
             .write_unaligned(map.add(24).cast::<u64>().read_unaligned())
     };
+    drop(g);
+    drop(t);
+    reset_refusal_spin();
     true
 }
 
@@ -984,12 +1324,14 @@ pub unsafe fn free_map(map: *mut u8) {
         ));
         return;
     };
+    let used_before = t.used();
+    let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept);
+        freed_slots.merge(trim(st, &t, at, size, kept));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!(
@@ -1006,7 +1348,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk"));
             add(
                 if gpu {
                     FREED_SLOTS_GPU
@@ -1035,13 +1377,18 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    let freed_budget = t.used() < used_before;
+    drop(g);
+    drop(t);
+    notify_freed(freed_budget, freed_slots);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+/// Returns any resulting free slot run on the touched small-page class.
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
@@ -1050,13 +1397,13 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             breach(format_args!(
                 "a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         };
         let Some(b) = st.blocks.get(&page).copied() else {
             breach(format_args!(
                 "a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"
             ));
-            return;
+            return FreedSlots::default();
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
@@ -1066,17 +1413,17 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
                  chunk is kept whole",
                 1u32 << b.order
             ));
-            return;
+            return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            st.unslot(
+            return st.unslot(
                 t,
                 at + (usize::from(kept) << 12),
                 16 - u32::from(kept & 0xF),
                 "a trim",
             );
         }
-        return;
+        return FreedSlots::default();
     }
     // A chunk of slots: the slots past the kept ones go back. Under 61441
     // bytes the title's own arithmetic would also give back a range of
@@ -1090,13 +1437,14 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(
+        return st.unslot(
             t,
             at + (usize::from(kept) << 12),
             n - u32::from(kept),
             "a trim of a small chunk",
         );
     }
+    FreedSlots::default()
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1160,6 +1508,10 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
+    if i == REFUSED_BUDGET {
+        REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
+    }
     add(
         if i == REFUSED_BUDGET {
             REFUSED_BUDGET_BYTES
@@ -1168,6 +1520,128 @@ fn refuse(i: usize, bytes: u64) {
         },
         bytes,
     );
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+}
+
+/// Hand-outs refused for the title's budget since the start (of
+/// [`REFUSED_TOTAL`]).
+static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// The elastic budget.
+//
+// The budget lowered for a small card ([`lower_budget`]) is what the title's
+// streaming holds as it runs; a new scene asks for more at once, while the
+// old one's memory is still held. At the budget the title's pager refuses,
+// and the title retries until its own fit has let the old scene go: seconds
+// of models and textures not there (roads, faces), with the card's memory
+// under its target all the while (a drive on a 6 GB card: the pool at 2399
+// of 2400 MB, 13,439 refusals in a frame, the card at 2.7 of 4.9 GB). So
+// while the title is refused for the budget and the card has room under its
+// target, the budget rises by [`ELASTIC_STEP`] a frame, up to the title's own
+// budget and the arena; once the refusals have stopped for [`ELASTIC_CALM`]
+// frames, or the card is past its target, it goes back down by a step a frame
+// toward the lowered one, never under what the pool holds then: a budget
+// lowered under the pool's use had the title retry tens of thousands of
+// times a frame and shed slowly (`crate::cardmem` module comment), one at its
+// use refuses only what is new, as at any budget. Only for the budget set
+// automatically for this card: one the launch asked for stands.
+
+/// The budget set for this card, and the most the elastic one rises to (the
+/// title's own, within the arena); 0: none set, nothing moves.
+static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
+/// Refusals for the budget at the last step, and frames since one.
+static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_SHRINK_COOL: AtomicU64 = AtomicU64::new(0);
+const ELASTIC_STEP: u64 = 32 << 20;
+const ELASTIC_CALM: u64 = 1800;
+/// Rate-limit elastic shrink steps (at most once per 15 frames) so the pool
+/// ceiling does not sawtooth every frame when VRAM hovers near the target.
+const ELASTIC_SHRINK_EVERY: u64 = 15;
+
+/// The elastic budget's next value: `budget` now, `base` and `most` its
+/// bounds, the pool's use `used`, refusals for the budget this frame,
+/// `calm` frames without any, and the card's use against its target.
+fn elastic_next(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    target: u64,
+) -> u64 {
+    if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
+        return (budget + ELASTIC_STEP).min(most);
+    }
+    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+        // Never under the pool's use, rounded up to a step.
+        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
+    }
+    budget
+}
+
+/// One frame's step of the elastic budget (comment above), with the card's
+/// use and target: the new budget if it moved.
+pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+    let base = ELASTIC_BASE.load(Relaxed);
+    if base == 0 || ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let total = REFUSED_FOR_BUDGET.load(Relaxed);
+    let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
+    let calm = if refused > 0 {
+        ELASTIC_CALM_FRAMES.store(0, Relaxed);
+        0
+    } else {
+        ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
+    };
+    let (used, budget) = title_use();
+    let mut next = elastic_next(
+        budget,
+        base,
+        ELASTIC_MOST.load(Relaxed),
+        used,
+        refused,
+        calm,
+        card,
+        target,
+    );
+    if next < budget {
+        let cool = ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed);
+        if cool % ELASTIC_SHRINK_EVERY != 0 {
+            next = budget;
+        }
+    } else if next > budget {
+        ELASTIC_SHRINK_COOL.store(0, Relaxed);
+    }
+    if next == budget {
+        return None;
+    }
+    let l = Locked::take();
+    // SAFETY: the title's pool budget, eight bytes in its image, written
+    // under its lock as its pager reads it.
+    unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    drop(l);
+    Some(next)
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1271,6 +1745,38 @@ fn refusals_line(
     )
 }
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1314,8 +1820,12 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1379,33 +1889,119 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn auto_stream_budget_only_lowers_four_gigabyte_cards() {
-        const MIB: u64 = 1 << 20;
-        // 6 GiB and up: the title's own pool, or the launch's, as given.
-        assert_eq!(auto_stream_budget(0, 4880 * MIB, 6 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 0);
+    fn the_elastic_budget_rises_for_a_scene_while_the_card_has_room_and_never_drops_under_the_use()
+    {
+        const MB: u64 = 1 << 20;
+        let (base, most) = (2400 * MB, 3968 * MB);
+        let target = 4899 * MB;
+        // Refused at the budget, the card with room: one step up a frame.
         assert_eq!(
-            auto_stream_budget(2000 * MIB, 4880 * MIB, 6 << 30),
+            elastic_next(base, base, most, base, 500, 0, 2700 * MB, target),
+            base + ELASTIC_STEP
+        );
+        // Not past the title's own.
+        assert_eq!(
+            elastic_next(most, base, most, most, 500, 0, 2700 * MB, target),
+            most
+        );
+        // The card at its target: refused as before, no rise.
+        assert_eq!(
+            elastic_next(base, base, most, base, 500, 0, target, target),
+            base
+        );
+        // Calm: a step down a frame, toward the lowered budget.
+        let raised = 3000 * MB;
+        assert_eq!(
+            elastic_next(
+                raised,
+                base,
+                most,
+                1500 * MB,
+                0,
+                ELASTIC_CALM,
+                4000 * MB,
+                target
+            ),
+            raised - ELASTIC_STEP
+        );
+        // Never under the pool's use (rounded up to a step).
+        assert_eq!(
+            elastic_next(
+                raised,
+                base,
+                most,
+                2990 * MB,
+                0,
+                ELASTIC_CALM,
+                4000 * MB,
+                target
+            ),
+            raised
+        );
+        // The card past its target lowers it without the calm, still not under the use.
+        assert_eq!(
+            elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, target),
+            raised - ELASTIC_STEP
+        );
+        // Not calm yet and the card with room: it stays.
+        assert_eq!(
+            elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, target),
+            raised
+        );
+        // At the lowered budget nothing goes lower.
+        assert_eq!(
+            elastic_next(
+                base,
+                base,
+                most,
+                100 * MB,
+                0,
+                ELASTIC_CALM,
+                6000 * MB,
+                target
+            ),
+            base
+        );
+    }
+
+    #[test]
+    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for budget always stands, whatever the card.
+        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+        assert_eq!(
+            auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30),
             2000 * MIB
         );
-        // A 4 GB card: half its budget, and an ask past that is capped.
+        // No ask: a third of the smaller of process budget and the adapter's
+        // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(
-            auto_stream_budget(0, 3500 * MIB, 4 << 30),
-            (3500 * MIB / 2) & !0xFFFF
+            auto_stream_budget(0, 9 << 30, 9 << 30),
+            ((9 << 30) / 3) & !0xFFFF
         );
+        // A third under the floor is raised to it: a 6–8 GB card's process
+        // budget would give <= 2730 MB, raised to AUTO_FLOOR; an asked-for
+        // budget under it still stands.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
         assert_eq!(
-            auto_stream_budget(2000 * MIB, 3500 * MIB, 4 << 30),
-            (3500 * MIB / 2) & !0xFFFF
+            auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30),
+            1500 * MIB
         );
-        assert_eq!(
-            auto_stream_budget(1000 * MIB, 3500 * MIB, 4 << 30),
-            1000 * MIB
-        );
-        // A larger adapter with a low budget, and unknown figures.
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+        // A larger adapter whose process budget currently sits below the
+        // gate (pressure, or a low --card-budget) is not a small card.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        // At and above the physical gate, and with either figure unknown,
+        // nothing is asked for.
+        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
     }
+
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused {
             budget,
@@ -1526,6 +2122,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    #[test]
     fn the_lock_is_taken_only_with_refusals_new_or_held() {
         assert!(!must_note(Refused::default(), false));
         assert!(must_note(Refused::default(), true));
@@ -1544,14 +2166,90 @@ mod tests {
     }
 
     #[test]
+    fn small_stream_categories_stay_at_title_budget_when_lowering() {
+        const MIB: u64 = 1 << 20;
+        let (asked, own) = (2880 * MIB, 4096 * MIB);
+        // <= 16 MiB categories stay untouched (#3895 world-map anti-hang).
+        assert_eq!(scaled_category_budget(0, asked, own), 0);
+        assert_eq!(scaled_category_budget(4 * MIB, asked, own), 4 * MIB);
+        assert_eq!(scaled_category_budget(16 * MIB, asked, own), 16 * MIB);
+        // > 16 MiB categories scale proportionally, 64 KiB aligned.
+        let scaled = scaled_category_budget(128 * MIB, asked, own);
+        assert_eq!(scaled, 90 * MIB);
+        assert_eq!(scaled & 0xFFFF, 0);
+    }
+
+    #[test]
     fn refusal_sums_saturate() {
+        let r_zero = Refused::default();
         let mut r = Refusals::new();
         let t0 = Instant::now();
         assert!(r.note(t0, refused(1, 1, 0, 0)).is_some());
         assert_eq!(r.note(t0, refused(1, u64::MAX, 0, 0)), None);
         assert_eq!(
-            r.note(t0 + REFUSALS_EVERY, Refused::default()),
+            r.note(t0 + REFUSALS_EVERY, r_zero),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_backoff_skips_short_bursts_and_times_out() {
+        reset_refusal_spin();
+        let mut entered = 0u32;
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            let end =
+                backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(20), || {
+                    entered += 1;
+                });
+            assert_eq!(end, None);
+        }
+        assert_eq!(entered, 0, "short burst under threshold must never park");
+        let end = backoff_refusal_with_hook(RefusalKind::Budget, Duration::from_millis(5), || {
+            entered += 1;
+        });
+        assert_eq!(entered, 1);
+        assert_eq!(end, Some(WaitEnd::Timeout));
+        reset_refusal_spin();
+    }
+
+    #[test]
+    fn refusal_backoff_wakes_promptly_on_matching_free() {
+        use std::sync::mpsc;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            reset_refusal_spin();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                assert_eq!(
+                    backoff_refusal_with_hook(
+                        RefusalKind::CpuSlots(2),
+                        Duration::from_secs(10),
+                        || {}
+                    ),
+                    None
+                );
+            }
+            let end = backoff_refusal_with_hook(
+                RefusalKind::CpuSlots(2),
+                Duration::from_secs(10),
+                || {
+                    let _ = entered_tx.send(());
+                },
+            );
+            let _ = done_tx.send(end);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must enter condvar");
+        // Unrelated GPU slot free must NOT wake a CPU slot waiter.
+        notify_freed(false, FreedSlots::single(true, 4));
+        assert!(done_rx.try_recv().is_err());
+        // Matching CPU slot free (run >= 2) wakes immediately.
+        notify_freed(false, FreedSlots::single(false, 2));
+        let end = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must wake on matching free");
+        assert_eq!(end, Some(WaitEnd::Freed));
+        handle.join().unwrap();
     }
 }

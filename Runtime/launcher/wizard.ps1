@@ -273,6 +273,7 @@ $exe = Join-Path $here 'bin\vicecity.exe'
 . (Join-Path $PSScriptRoot 'vc-record.ps1')
 . (Join-Path $PSScriptRoot 'vc-update.ps1')
 . (Join-Path $PSScriptRoot 'vc-advanced.ps1')
+. (Join-Path $PSScriptRoot 'vc-tools.ps1')
 . (Join-Path $PSScriptRoot 'vc-saves.ps1')
 $store = if ($SelfTest) { Join-Path ([IO.Path]::GetTempPath()) ('vc-wizard-selftest-' + [guid]::NewGuid().ToString('N') + '.json') } else { Join-Path $here 'Data\profiles.json' }
 $setupScript = Join-Path $PSScriptRoot 'setup.ps1'
@@ -284,7 +285,7 @@ $pageFileScript = Join-Path $PSScriptRoot 'set-pagefile.ps1'
 $script:cards = @()
 $script:report = $null
 $script:profile = $null          # the profile saved on step 3 (or picked on Home)
-$script:pageNames = 'Home', 'System', 'Game', 'Graphics', 'Recording', 'Build', 'Settings', 'Advanced', 'Saves'      # Saves is step 4 of the wizard (it is last in this list only to keep the page numbers)
+$script:pageNames = 'Home', 'System', 'Game', 'Graphics', 'Recording', 'Build', 'Settings', 'Advanced', 'Saves', 'Tools', 'Options'      # Saves is step 4 of the wizard (it is last in this list only to keep the page numbers)
 $script:page = 0
 $script:startMaximized = $true      # the launcher opens maximised (user, 12 Dec 2026); the title bar restores it
 $script:standalone = $false      # the Recording page opened from Settings (Save returns to Settings)
@@ -639,8 +640,47 @@ $tUpdate = New-Tile 'Check for updates' 320 112 'Looks at the repository for a n
 $tCache = New-Tile 'Build graphics cache...' 0 168 'Compiles the shaders and pipelines of your card (once per card, 10-30 minutes). Offered again after an update.'
 $tBuild = New-Tile 'Install and build the program...' 320 168 'Installs the build tools and builds the program. Needed once, and after an update that changed the program.'
 $tWizard = New-Tile 'Run the setup wizard again...' 0 224 'The five setup steps: this PC, the game folder, graphics, recording, build.'
+$tTools = New-Tile 'Tools and launch options...' 320 224 'Upscaler files (DLSS, FSR), high-performance GPU, NVIDIA shader heap, page file, shader cache, settings backup, and the launch options: VRAM optimisation, no tearing, 60 Hz, HDR, anisotropic filtering.'
 $btnSetDone = New-Tile 'Done' 160 284 $null; $btnSetDone.Height = 40; $btnSetDone.Font = New-Object Drawing.Font('Segoe UI', 11, [Drawing.FontStyle]::Bold)
-$panels['Settings'].Controls.AddRange(@($tEditor, $tRecording, $tBasic, $tAdvPerf, $tAdvanced, $tUpdate, $tCache, $tBuild, $tWizard, $btnSetDone))
+$panels['Settings'].Controls.AddRange(@($tEditor, $tRecording, $tBasic, $tAdvPerf, $tAdvanced, $tUpdate, $tCache, $tBuild, $tWizard, $tTools, $btnSetDone))
+
+# ---------- Tools (the maintenance tools of AmerLauncher, in ViceCity's look: launcher\vc-tools.ps1) and Options (launch options)
+$tUpscaler = New-Tile 'Upscaler files (DLSS, FSR)...' 0 0 'Downloads NVIDIA DLSS, AMD FSR and the DLSS frame generation files from the vendors'' own GitHub, checks each file''s SHA-256 against a pinned value, and puts them in bin\. Only what is missing is fetched.'
+$tGpu = New-Tile 'High-performance GPU: ...' 320 0 'Windows'' own per-program setting (Settings > System > Display > Graphics): the game always runs on the discrete card on a laptop. Needs no administrator.'
+$tHeap = New-Tile 'NVIDIA shader heap...' 0 56 'Raises the NVIDIA driver''s shader heap for the game (1024 MiB on 6 GB cards, 2048 MiB on bigger ones) so it does not crash with a device-lost error (0x887A0005). Asks for administrator rights once.'
+$tPagefile = New-Tile 'Windows page file...' 320 56 'The game needs 20-35 GB of commit: sets the page file on your fastest drive, then asks you to restart the PC.'
+$tClear = New-Tile 'Clear the shader cache...' 0 112 'Deletes the compiled shaders and pipelines of every card (saves and settings stay). Build the graphics cache again afterwards.'
+$tRestore = New-Tile 'Restore settings backup' 320 112 'Puts back the settings.ini the launcher saved before it first changed it (one backup per card).'
+$tLogs = New-Tile 'Open the logs folder' 0 168 'The newest log of the game (play.log) and the launcher''s own logs.'
+$tOptions = New-Tile 'Launch options...' 320 168 'VRAM optimisation, no tearing, temporary 60 Hz, HDR, anisotropic filtering, water fix, intro.'
+$lblTools = New-Label '' 0 232 620 44; $lblTools.Tag = 'dim'
+$panels['Tools'].Controls.AddRange(@($tUpscaler, $tGpu, $tHeap, $tPagefile, $tClear, $tRestore, $tLogs, $tOptions, $lblTools))
+
+# launch options: each tile cycles through its values and writes config\vicecity.ini (start-game.ps1 turns them into the game's switches)
+$script:optionDefs = @(
+    @{ Key = 'vram_optimization'; Label = 'VRAM optimisation'; Values = @('auto', 'yes', 'no'); Tip = 'Heap tuning, 1080p interface targets and the Series S profile: about 420 MB less VRAM. Auto = on for cards with 6.8 GB or less (the same line AMER draws).' },
+    @{ Key = 'no_tearing'; Label = 'No tearing (V-sync)'; Values = @('no', 'yes'); Tip = 'Turns DXGI tearing off: no mid-screen tear on a 60 Hz screen.' },
+    @{ Key = 'temp_60hz'; Label = 'Temporary 60 Hz'; Values = @('no', 'yes'); Tip = 'A 144 Hz screen is set to 60 Hz while the game runs (uneven 30/60 fps pacing otherwise), and back after.' },
+    @{ Key = 'hdr'; Label = 'HDR output'; Values = @('no', 'yes'); Tip = 'HDR10 on an HDR display.' },
+    @{ Key = 'force_af'; Label = 'Anisotropic filtering'; Values = @('default', '2', '4', '8', '16'); Tip = 'Texture sharpness at oblique angles.' },
+    @{ Key = 'water_alias_fix'; Label = 'Water halo fix'; Values = @('no', 'yes'); Tip = 'Strict tiled memory aliasing against artifacts on beaches and water (uses more VRAM).' },
+    @{ Key = 'intro'; Label = 'Intro video'; Values = @('skip', 'play'); Tip = 'Skip the intro and go straight to the title screen.' },
+    @{ Key = 'runtime'; Label = 'Runtime'; Values = @('auto', 'unified', 'legacy'); Tip = 'Auto: a card without hardware ray tracing (GTX 16 and older) runs on the pre-merge runtime in bin\legacy, which keeps it stable; every other card runs the unified one. Pick unified or legacy to force it for every card.' },
+    @{ Key = 'dlss_preset'; Label = 'DLSS preset'; Values = @('default', 'E', 'K', 'M'); Tip = 'The DLSS model preset: E is crisp and fast on RTX 20/30, K and M are the newer transformer models for RTX 40/50.' }
+)
+$script:optTiles = @{}
+$i = 0; foreach ($d in $script:optionDefs) { $tl = New-Tile $d.Label (320 * ($i % 2)) (56 * [Math]::Floor($i / 2)) $d.Tip; $tl.Tag = 'tile'; $script:optTiles[$d.Key] = $tl; $panels['Options'].Controls.Add($tl); $i++ }
+function Get-OptionValue($d) { $v = "$((Get-VcConfig)[$d.Key])"; if (-not $v -or $d.Values -notcontains $v) { $v = $d.Values[0] }; $v }
+function Update-OptionTiles { foreach ($d in $script:optionDefs) { $script:optTiles[$d.Key].Text = "$($d.Label): $((Get-OptionValue $d).ToUpper())" } }
+function Cycle-Option([string]$Key) { $d = $script:optionDefs | Where-Object { $_.Key -eq $Key }; $cur = Get-OptionValue $d; $n = $d.Values[(([array]::IndexOf($d.Values, $cur)) + 1) % $d.Values.Count]; Set-VcConfigValue $Key $n; Update-OptionTiles }
+function Update-ToolsTiles {
+    $exe = Join-Path $script:VcProgram 'bin\vicecity.exe'
+    $tGpu.Text = 'High-performance GPU: ' + $(if (Test-VcHighPerfGpu $exe) { 'ON' } else { 'OFF' })
+    $st = @(Get-VcUpscalerStatus (Join-Path $script:VcProgram 'bin'))
+    $have = @($st | Where-Object { $_.Present }).Count
+    $tUpscaler.Text = "Upscaler files (DLSS, FSR)...   $have of $($st.Count) present"
+    $lblTools.Text = 'Upscaler files are checked against pinned SHA-256 values before they are used. The cache and the settings backup are per PC.'
+}
 
 # ---------- Advanced settings (generated from the game's settings.ini)
 $cmbAdvFile = New-Combo 60 0 270
@@ -1078,8 +1118,8 @@ function Show-Page([int]$i) {
     $script:page = $i
     foreach ($n in $script:pageNames) { $panels[$n].Visible = ($n -eq $script:pageNames[$i]) }
     $name = $script:pageNames[$i]
-    $subtitle.Text = if ($name -eq 'Recording' -and $script:standalone) { 'Recording settings' } else { switch ($name) { 'Home' { '' } 'System' { 'Step 1 of 6: this PC' } 'Game' { 'Step 2 of 6: the game' } 'Graphics' { 'Step 3 of 6: graphics' } 'Saves' { 'Step 4 of 6: your saves (optional)' } 'Recording' { 'Step 5 of 6: recording' } 'Build' { 'Step 6 of 6: build' } 'Settings' { 'Settings' } 'Advanced' { 'Advanced settings' } } }
-    $btnBack.Visible = ($name -notin 'Home', 'Settings'); $btnNext.Visible = ($name -notin 'Home', 'Settings', 'Advanced')
+    $subtitle.Text = if ($name -eq 'Recording' -and $script:standalone) { 'Recording settings' } else { switch ($name) { 'Home' { '' } 'System' { 'Step 1 of 6: this PC' } 'Game' { 'Step 2 of 6: the game' } 'Graphics' { 'Step 3 of 6: graphics' } 'Saves' { 'Step 4 of 6: your saves (optional)' } 'Recording' { 'Step 5 of 6: recording' } 'Build' { 'Step 6 of 6: build' } 'Settings' { 'Settings' } 'Advanced' { 'Advanced settings' } 'Tools' { 'Tools' } 'Options' { 'Launch options' } } }
+    $btnBack.Visible = ($name -notin 'Home', 'Settings'); $btnNext.Visible = ($name -notin 'Home', 'Settings', 'Advanced', 'Tools', 'Options')
     # The gear (Settings) belongs to the HOME screen only: in the setup sequence it would let a user jump out of it half way.
     $btnGear.Visible = ($name -eq 'Home')
     $btnNext.Text = if ($name -eq 'Recording' -and $script:standalone) { 'Save' } elseif ($name -in 'Graphics', 'Recording') { 'Save and continue' } elseif ($name -eq 'Build') { 'Finish' } elseif ($name -eq 'Saves') { $(if ($script:savesDone) { 'Next' } else { 'Skip' }) } else { 'Next' }
@@ -1093,6 +1133,8 @@ function Show-Page([int]$i) {
         'Build' { Update-BuildPage; $btnNext.Enabled = $true }
         'Settings' { Update-SettingsTiles }
         'Advanced' { Adv-Load }
+        'Tools' { Update-ToolsTiles }
+        'Options' { Update-OptionTiles }
     }
     if ($name -eq 'Home') { $btnGear.Size = New-Object Drawing.Size(46, 44); $btnGear.Location = New-Object Drawing.Point((20 + $btnHomePlay.Width + 12), (84 + $btnHomePlay.Top + 12)) } else { $btnGear.Size = New-Object Drawing.Size(46, 32); $btnGear.Location = New-Object Drawing.Point(20, 424) }
     # (it was added after the page panels, so it sat BEHIND the Home panel and could not be seen or clicked on the real window)
@@ -1111,6 +1153,8 @@ function Go-Next {
 }
 function Go-Back {
     if ($script:pageNames[$script:page] -eq 'Advanced') { Show-Page 6; return }
+    if ($script:pageNames[$script:page] -eq 'Tools') { Show-Page 6; return }
+    if ($script:pageNames[$script:page] -eq 'Options') { Show-Page 9; return }
     if ($script:standalone) { $script:standalone = $false; Show-Page 6; return }
     if ($script:pageNames[$script:page] -eq 'Recording') { Show-Page 8; return }          # Recording <- Saves <- Graphics
     if ($script:pageNames[$script:page] -eq 'Saves') { Show-Page 3; return }
@@ -1126,6 +1170,28 @@ function Do-HomePlay {
     # The launcher closes once the game is starting and stays closed until the user opens ViceCity.exe again (nothing reopens it).
     if (-not $SelfTest) { $form.Close() }
 }
+function Do-ToggleGpu { $exe = Join-Path $script:VcProgram 'bin\vicecity.exe'; if (Test-VcHighPerfGpu $exe) { Remove-VcHighPerfGpu $exe } else { Set-VcHighPerfGpu $exe }; Update-ToolsTiles }
+function Do-Upscalers {
+    if (-not (Confirm-Action "Download the missing DLSS, FSR and DLSS frame generation files (about 100 MB) from NVIDIA's and AMD's own GitHub into bin\?`r`nEach file is checked against a pinned SHA-256 before it is used.")) { return }
+    Start-Console ("-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\tools-run.ps1`" -Action Upscalers -Dlss -Fsr -FrameGen")
+}
+function Do-ShaderHeap {
+    $card = @($script:cards) | Select-Object -First 1; $mb = if ($card -and [int]$card.Mb -le 6800) { 1024 } else { 2048 }
+    if (-not (Confirm-Action "Set the NVIDIA shader heap of the game to $mb MiB?`r`nWindows asks for administrator rights once. It stops the device-lost crash (0x887A0005) on NVIDIA cards.")) { return }
+    Start-Console ("-NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\tools-run.ps1`" -Action ShaderHeap -Mb $mb")
+}
+function Do-ClearCache {
+    if (-not (Confirm-Action "Delete the compiled shaders and pipelines of every card?`r`nSaves and settings stay. Build the graphics cache again afterwards (10-30 minutes).")) { return }
+    $root = Join-Path ([string](Get-VcConfig)['game_dir']) 'Caches'; $n = 0
+    if (Test-Path $root) { foreach ($d in Get-ChildItem $root -Directory) { $n += (Clear-VcShaderCache $d.FullName) } }
+    Set-VcConfigValue update_cache_check 'yes'; Update-SettingsTiles
+    Show-Message "Deleted $n cache files. Settings > Build graphics cache... builds them again."
+}
+function Do-RestoreSettings {
+    $n = 0; foreach ($f in @(Find-VcSettingsFiles)) { if (Restore-VcSettingsBackup $f.Path) { $n++ } }
+    Show-Message $(if ($n) { "Restored the saved settings.ini of $n card(s)." } else { 'There is no backup yet: the launcher saves one the first time it changes a settings file.' })
+}
+function Do-OpenLogs { $d = Join-Path $here 'logs'; New-Item -ItemType Directory -Force $d | Out-Null; if (-not $SelfTest) { Start-Process explorer.exe -ArgumentList "`"$d`"" } else { $script:lastConsole = "explorer $d" } }
 function Do-PageFile { Start-Console ("-NoProfile -ExecutionPolicy Bypass -Command `"& '$pageFileScript'; Read-Host 'Finished. RESTART the PC before you start the game. Press Enter to close this window'`"") }
 function Do-Build {
     $g = [string](Get-VcConfig)['game_dir']
@@ -1281,6 +1347,16 @@ $tUpdate.Add_Click({ Do-CheckUpdate })
 $tCache.Add_Click({ Do-Cache })
 $tBuild.Add_Click({ Do-Build })
 $tWizard.Add_Click({ Do-GearWizard })
+$tTools.Add_Click({ Show-Page 9 })
+$tOptions.Add_Click({ Show-Page 10 })
+foreach ($d in $script:optionDefs) { $k = $d.Key; $script:optTiles[$k].Add_Click({ Cycle-Option $k }.GetNewClosure()) }
+$tGpu.Add_Click({ Do-ToggleGpu })
+$tUpscaler.Add_Click({ Do-Upscalers })
+$tHeap.Add_Click({ Do-ShaderHeap })
+$tPagefile.Add_Click({ Do-PageFile })
+$tClear.Add_Click({ Do-ClearCache })
+$tRestore.Add_Click({ Do-RestoreSettings })
+$tLogs.Add_Click({ Do-OpenLogs })
 $cmbAdvFile.Add_SelectedIndexChanged({ if (-not $script:advLoading) { Adv-ReadFile; Adv-Rows } })
 $cmbAdvSection.Add_SelectedIndexChanged({ if (-not $script:advLoading) { Adv-Rows } })
 $txtAdvSearch.Add_TextChanged({ if (-not $script:advLoading) { Adv-Rows } })
@@ -1310,7 +1386,7 @@ if ($SelfTest) {
     function Check([string]$what, [bool]$ok) { if ($ok) { "PASS  $what" } else { "FAIL  $what"; $script:fail++ } }
     function Click([Windows.Forms.Control]$c) { try { $c.GetType().GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance').Invoke($c, @([EventArgs]::Empty)) | Out-Null } catch { "FAIL  click handler of '$($c.Text)' threw: $($_.Exception.InnerException.Message)"; $script:fail++ } }
     try {
-        Check 'nine pages exist (Home, 6 wizard steps incl. Saves, Settings, Advanced)' ($panels.Count -eq 9)
+        Check 'eleven pages exist (Home, 6 wizard steps incl. Saves, Settings, Advanced, Tools, Options)' ($panels.Count -eq 11)
         Check 'no profile yet: starts on step 1 (the setup wizard)' ($startPage -eq 1)
         Show-Page 1
         Check 'System page lists memory, cards and setup' ($txtSystem.Text -match 'Memory' -and $txtSystem.Text -match 'Graphics cards' -and $txtSystem.Text -match 'Setup')
@@ -1458,9 +1534,26 @@ if ($SelfTest) {
         Click $btnGear
         Check 'Gear opens the Settings screen (a page, not a pop-up menu)' ($script:pageNames[$script:page] -eq 'Settings' -and $subtitle.Text -eq 'Settings' -and -not $btnGear.Visible)
         $tiles = @($panels['Settings'].Controls | Where-Object { $_ -is [Windows.Forms.Button] })
-        Check 'Settings: nine tiles in two columns and a Done button' ($tiles.Count -eq 10 -and @($tiles | Where-Object { $_.Left -eq 0 }).Count -ge 5 -and @($tiles | Where-Object { $_.Left -eq 320 }).Count -eq 4)
+        Check 'Settings: ten tiles in two columns and a Done button' ($tiles.Count -eq 11 -and @($tiles | Where-Object { $_.Left -eq 0 }).Count -ge 5 -and @($tiles | Where-Object { $_.Left -eq 320 }).Count -eq 5)
         $texts = ($tiles | ForEach-Object { $_.Text }) -join '|'
         Check 'Settings: Profile Editor, Recording, both performance screens, Advanced settings, Dark mode, updates, cache, build, wizard' ($texts -match 'Profile Editor' -and $texts -match 'Recording settings' -and $texts -match 'Basic performance' -and $texts -match 'Advanced performance' -and $texts -match 'Advanced settings' -and $texts -match 'updates' -and $texts -match 'graphics cache' -and $texts -match 'Install and build' -and $texts -match 'setup wizard')
+        Click $tTools
+        Check 'Tools: opens from Settings with eight tiles and the Back button' ($script:pageNames[$script:page] -eq 'Tools' -and $subtitle.Text -eq 'Tools' -and $btnBack.Visible -and @($panels['Tools'].Controls | Where-Object { $_ -is [Windows.Forms.Button] }).Count -eq 8)
+        Check 'Tools: the GPU and upscaler tiles show their state' ($tGpu.Text -match 'High-performance GPU: (ON|OFF)' -and $tUpscaler.Text -match 'present')
+        Click $tUpscaler
+        Check 'Tools: Upscaler files runs tools-run.ps1 -Action Upscalers' ($script:lastConsole -match 'tools-run\.ps1' -and $script:lastConsole -match 'Upscalers')
+        Click $tHeap
+        Check 'Tools: NVIDIA shader heap runs tools-run.ps1 with 1024 or 2048' ($script:lastConsole -match 'ShaderHeap' -and $script:lastConsole -match '-Mb (1024|2048)')
+        Click $tLogs
+        Check 'Tools: Open the logs folder opens the logs folder' ($script:lastConsole -match 'explorer .*logs')
+        Click $tOptions
+        Check 'Options: nine launch-option tiles on their own page' ($script:pageNames[$script:page] -eq 'Options' -and $script:optTiles.Count -eq 9 -and $subtitle.Text -eq 'Launch options')
+        Click $script:optTiles['no_tearing']
+        Check 'Options: a tile cycles its value into config\vicecity.ini' ("$((Get-VcConfig)['no_tearing'])" -eq 'yes' -and $script:optTiles['no_tearing'].Text -match 'YES')
+        Click $script:optTiles['no_tearing']; Click $script:optTiles['force_af']; Click $script:optTiles['force_af']
+        Check 'Options: a second click cycles on (no tearing back to NO, anisotropic default -> 2 -> 4)' ("$((Get-VcConfig)['no_tearing'])" -eq 'no' -and "$((Get-VcConfig)['force_af'])" -eq '4')
+        Click $btnBack; Check 'Options: Back returns to Tools' ($script:pageNames[$script:page] -eq 'Tools')
+        Click $btnBack; Check 'Tools: Back returns to Settings' ($script:pageNames[$script:page] -eq 'Settings')
         Check 'Settings: the old drop-down gear menu is gone' (-not (Get-Variable menu -ErrorAction SilentlyContinue))
         Check 'Settings: performance toggles start OFF' ($tBasic.Text -match 'OFF' -and $tAdvPerf.Text -match 'OFF')
         Click $tBasic

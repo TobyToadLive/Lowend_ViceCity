@@ -24,6 +24,37 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
+/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
+/// frame pacing without burning CPU when `wait == 0`.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Splits a wait duration into `(coarse_sleep, should_spin)`: returns
+/// `(ZERO, false)` for zero waits (zero overhead when GPU-bound/uncapped),
+/// otherwise sleeps up to [`SPIN_MARGIN`] before the deadline and spins the tail.
+fn sleep_spin_split(wait: Duration) -> (Duration, bool) {
+    if wait.is_zero() {
+        (Duration::ZERO, false)
+    } else if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, true)
+    } else {
+        (Duration::ZERO, true)
+    }
+}
+
+fn wait_precise(wait: Duration) {
+    let (sleep_for, spin) = sleep_spin_split(wait);
+    if !spin {
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    if !sleep_for.is_zero() {
+        std::thread::sleep(sleep_for);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -148,10 +179,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        wait_precise(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        wait_precise(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -168,6 +199,7 @@ pub(crate) extern "system" fn wait(
         // The title's frame as it begins one: the origin event's new token.
         vicecity_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
+        crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {
@@ -202,4 +234,23 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, false));
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(500)),
+            (Duration::ZERO, true)
+        );
+        assert_eq!(sleep_spin_split(SPIN_MARGIN), (Duration::ZERO, true));
+        assert_eq!(
+            sleep_spin_split(Duration::from_micros(16_667)),
+            (Duration::from_micros(16_667 - 1500), true)
+        );
+    }
 }

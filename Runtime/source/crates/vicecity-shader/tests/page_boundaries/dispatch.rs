@@ -4,9 +4,7 @@ use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
 use vicecity_shader::emit::host::Host;
-use vicecity_shader::emit::{
-    HostShader, MEMORY_FAULTS, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
-};
+use vicecity_shader::emit::{HostShader, MEMORY_FAULTS, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
 use vicecity_shader::native::RootType;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -136,7 +134,12 @@ impl Case {
             let mapped = page == 0 || self.resident;
             if self.active && !mapped {
                 let page = (self.boundary / PAGE_BYTES) as u32;
-                data[3][(page % (MEMORY_FAULTS - 1) + 1) as usize] = page;
+                let slot = if vicecity_shader::emit::memory_fast_fault() {
+                    (page & ((MEMORY_FAULTS >> 1) - 1)) + 1
+                } else {
+                    page % (MEMORY_FAULTS - 1) + 1
+                };
+                data[3][slot as usize] = page;
             }
             let store = STORE_BASE + k as u32;
             match self.op {

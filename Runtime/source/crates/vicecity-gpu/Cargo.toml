@@ -39,18 +39,20 @@ cc = "1"
 
 [dev-dependencies]
 vicecity-shader = { workspace = true, features = ["host"] }
+# Turns `test-shim` on for this crate's tests and for nothing else.
+vicecity-gpu = { path = ".", features = ["test-shim"] }
 
 [features]
+# Kept for the build command and the other crates' feature lists: AMER's runtime always has both.
+subrender = []
+hwrt = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
-# 8 subrender threads (THIN=0) for parallel command recording.
-# Requires: Enhanced Barriers + Multi-Queue.
-subrender = []
-# Hardware Ray Tracing (DXR 1.1) with RayQuery, BLAS/TLAS, lazy RT PSO.
-# Requires: Enhanced Barriers + Multi-Queue + DXR 1.1 GPU.
-hwrt = []
+# Test support only: compiles `d3d12ma/test_shim.cpp` (heaps on virtual blocks for
+# `texheap`'s tests). Turned on by the dev-dependency above; not for a build.
+test-shim = []
 
 [lints]
 workspace = true

@@ -119,6 +119,22 @@ if ($AdapterIndex -ge 0) { $env:VICECITY_ADAPTER_INDEX = $AdapterIndex.ToString(
 # half. -Ultrawide renders at 2560x1080 in place of 1920x1080.
 if (-not $Windowed) { $env:VICECITY_DISPLAY_MODE = 'borderless' }
 if ($Ultrawide) { $env:VICECITY_RESOLUTION = '2560x1080' }
+# AMER's tuned runtime defaults and the launch options (launcher: gear > Tools and launch options > Launch options; config\vicecity.ini): vc-tools.ps1 Get-VcLaunchEnvironment.
+. (Join-Path $PSScriptRoot 'vc-tools.ps1')
+try {
+    $freeGb = [int]((Get-PSDrive -Name ($gameDir.Substring(0, 1)) -ErrorAction Stop).Free / 1GB)
+    $ramGb = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+} catch { $freeGb = 20; $ramGb = 16 }
+$hasRt = ($rawName -match 'RTX|Quadro RTX|Arc|RX\s*[6-9]\d{3}')      # hardware ray tracing: RTX, Arc, RDNA 2 or newer (a GTX 16xx has none)
+# Which runtime runs this card (vc-tools.ps1 Get-VcRuntimeChoice). The pre-merge runtime gets none of AMER's launch recipe: its caches were made without it and a changed environment would make it compile everything again.
+$legacyExe = Join-Path $bin 'legacy\vicecity.exe'
+$runtime = Get-VcRuntimeChoice $cfg $rawName (Test-Path $legacyExe)
+if ($runtime -ne 'legacy' -or $Exe) {
+    $launchEnv = Get-VcLaunchEnvironment $cfg $cardMb ($rawName -match 'NVIDIA|GeForce|RTX|GTX') ([Environment]::ProcessorCount) $freeGb $ramGb ([bool]$Warmup) $hasRt
+    foreach ($k in $launchEnv.Keys) { Set-Item "env:$k" $launchEnv[$k] }
+    if ($launchEnv.Contains('VICECITY_DLSS_PRESET') -and $env:VICECITY_UPSCALER -eq 'dlss') { $env:VICECITY_DLSS_PRESET = $launchEnv['VICECITY_DLSS_PRESET'] }
+}
+if ("$($cfg['intro'])" -eq 'play') { $Intro = [switch]$true }
 # -Set 'NAME=value;NAME=value': extra settings for one run (A/B measurements).
 foreach ($pair in ($Set -split ';' | Where-Object { $_ })) {
     $name, $value = $pair -split '=', 2
@@ -144,10 +160,12 @@ Write-Host "preset ${Preset}: $($opt['frame_rate']) frames a second, stream budg
 Write-Host "cache: $($env:VICECITY_CACHE_DIR)"
 Write-Host "upscaler: $(if ($env:VICECITY_UPSCALER) { "$($env:VICECITY_UPSCALER) $($env:VICECITY_UPSCALER_SCALE) (internal render below 1080p)" } else { 'off (native 1080p)' })"
 Write-Host "log:  $log"
-$exePath = if ($Exe) { $Exe } else { Join-Path $bin 'vicecity.exe' }
+$exePath = if ($Exe) { $Exe } elseif ($runtime -eq 'legacy') { $legacyExe } else { Join-Path $bin 'vicecity.exe' }
+if ($runtime -eq 'legacy' -and -not $Exe) { Write-Host "runtime: the pre-merge runtime (bin\legacy), because $cardName has no hardware ray tracing; the unified runtime does not run such a card stably yet (config\vicecity.ini: runtime = unified to try it)" -ForegroundColor Yellow }
 # -DryRun: show where everything points (and whether it exists), start nothing.
 if ($DryRun) {
-    foreach ($row in @(@('program', $exePath), @('game', $title), @('cache (this card)', $env:VICECITY_CACHE_DIR), @('saves (this card)', $env:VICECITY_DATA_DIR), @('shader replacements', (Join-Path $bin 'shader-replace')), @('Agility runtime', (Join-Path $bin 'D3D12')), @('DLSS', $env:VICECITY_DLSS_PATH), @('FSR', $env:VICECITY_FSR_PATH), @('log', $log))) {
+    Write-Host ('{0,-20} {1}' -f 'runtime', $runtime)
+    foreach ($row in @(@('program', $exePath), @('game', $title), @('cache (this card)', $env:VICECITY_CACHE_DIR), @('saves (this card)', $env:VICECITY_DATA_DIR), @('shader replacements', (Join-Path (Split-Path -Parent $exePath) 'shader-replace')), @('Agility runtime', (Join-Path (Split-Path -Parent $exePath) 'D3D12')), @('DLSS', $env:VICECITY_DLSS_PATH), @('FSR', $env:VICECITY_FSR_PATH), @('log', $log))) {
         '{0,-20} {1,-7} {2}' -f $row[0], $(if (Test-Path $row[1]) { 'found' } else { 'MISSING' }), $row[1]
     }
     'card                 ' + $cardName
@@ -155,6 +173,9 @@ if ($DryRun) {
     'performance screen   ' + $(if ($env:VICECITY_PERF_OVERLAY) { $env:VICECITY_PERF_OVERLAY } else { 'off (~ in the game)' })
     exit 0
 }
+# Temporary 60 Hz (launch option): a display above 65 Hz is set to 60 Hz while the game runs and put back after (also if the launcher is closed meanwhile: this script waits for the game).
+$hzWas = 0
+if ("$($cfg['temp_60hz'])" -eq 'yes' -and -not $Warmup) { try { $hzWas = Set-VcTemporaryHz 60; if ($hzWas) { Write-Host "display: $hzWas Hz -> 60 Hz while the game runs" } } catch { Write-Warning ('60 Hz switch failed: ' + $_.Exception.Message) } }
 $p = Start-Process -FilePath $exePath -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
@@ -201,6 +222,7 @@ if ($Windowed) { try {
 } catch { Write-Warning "Could not position game window: $_" } }
 
 $p.WaitForExit()
+if ($hzWas) { Restore-VcHz $hzWas; Write-Host "display: back to $hzWas Hz" }
 Stop-VcRecording $recProc
 Get-Content "$log.err" | Add-Content $log
 Remove-Item -LiteralPath "$log.err"

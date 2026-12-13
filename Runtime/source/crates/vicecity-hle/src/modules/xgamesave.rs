@@ -274,6 +274,40 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Retries a filesystem operation on transient Windows sharing/access errors
+/// (e.g. Windows Defender / Search Indexer briefly scanning newly flushed save
+/// files inside `v<N>.new` before `rename` or `remove_dir_all`).
+/// Up to 12 attempts with bounded backoff (~400 ms total).
+#[cfg(windows)]
+fn retry_win_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const DELAYS_MS: [u64; 11] = [5, 10, 15, 20, 25, 35, 45, 50, 60, 65, 70];
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e)
+                if attempt < DELAYS_MS.len()
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        )) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_win_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    op()
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -284,7 +318,7 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        retry_win_fs(|| std::fs::remove_dir_all(&staged))?;
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -304,7 +338,8 @@ fn commit(
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    let target = dir.join(format!("v{number}"));
+    retry_win_fs(|| std::fs::rename(&staged, &target))?;
     Ok(())
 }
 
@@ -692,12 +727,96 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Err(e) => return io_error(&dir, &e),
     }
     let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    let _ = retry_win_fs(|| std::fs::remove_dir_all(&gone));
+    if let Err(e) = retry_win_fs(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
+}
+
+/// Proves `commit()` (both `remove_dir_all` of stale `v{N}.new` and `rename` of
+/// `v{N}.new` -> `v{N}`) succeeds when another process such as Windows Defender
+/// transiently holds a read handle on a file inside `v{N}.new` for 30 ms.
+#[cfg(all(test, windows))]
+#[test]
+fn commit_retries_past_transient_windows_read_lock() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "vicecity-win-retry-{}-{unique}",
+        std::process::id()
+    ));
+    let dir = container_dir(&root, "slot");
+
+    // 1) Transient read lock on a stale file inside `v1.new` (hits `remove_dir_all` inside `commit()`).
+    let staged1 = dir.join("v1.new");
+    std::fs::create_dir_all(&staged1).unwrap();
+    let locked1 = staged1.join("0");
+    std::fs::write(&locked1, b"stale").unwrap();
+    let ready1 = Arc::new(Barrier::new(2));
+    let ready1_bg = ready1.clone();
+    let locked1_bg = locked1.clone();
+    let holder1 = std::thread::spawn(move || {
+        // FILE_SHARE_READ (1) without FILE_SHARE_DELETE: mimics AV scanner read handle.
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked1_bg)
+            .expect("open lock handle on v1.new/0");
+        ready1_bg.wait();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(handle);
+    });
+    ready1.wait();
+    commit(
+        &dir,
+        1,
+        "slot",
+        "Slot",
+        &[("save", Source::Data(b"fresh-v1"))],
+    )
+    .expect("commit() must retry past 30 ms transient lock on v1.new");
+    holder1.join().unwrap();
+    let c = Container {
+        dir: dir.clone(),
+        name: "slot".into(),
+    };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"fresh-v1");
+
+    // 2) Transient read lock on a file inside `v2.new` during `rename("v2.new" -> "v2")`.
+    let staged2 = dir.join("v2.new");
+    let target2 = dir.join("v2");
+    std::fs::create_dir_all(&staged2).unwrap();
+    let locked2 = staged2.join("0");
+    std::fs::write(&locked2, b"fresh-v2").unwrap();
+    std::fs::write(staged2.join(MANIFEST), manifest("slot", "Slot", &["save"])).unwrap();
+    let ready2 = Arc::new(Barrier::new(2));
+    let ready2_bg = ready2.clone();
+    let locked2_bg = locked2.clone();
+    let holder2 = std::thread::spawn(move || {
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked2_bg)
+            .expect("open lock handle on v2.new/0");
+        ready2_bg.wait();
+        std::thread::sleep(Duration::from_millis(30));
+        drop(handle);
+    });
+    ready2.wait();
+    retry_win_fs(|| std::fs::rename(&staged2, &target2))
+        .expect("rename of v2.new -> v2 must retry past 30 ms transient read lock");
+    holder2.join().unwrap();
+    assert_eq!(read(&c, None).unwrap()[0].1, b"fresh-v2");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.

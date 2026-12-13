@@ -510,6 +510,21 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
@@ -535,4 +550,35 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+}
+
+#[test]
+fn byte_gate_bounds_queue_and_allows_oversized_blob_when_empty() {
+    let gate = ByteGate::new();
+    assert!(gate.acquire(500, 100, Duration::from_millis(50)));
+    assert!(!gate.acquire(1, 100, Duration::from_millis(20)));
+    assert_eq!(gate.queued(), 500);
+    gate.release(500);
+    assert_eq!(gate.queued(), 0);
+    assert!(gate.acquire(60, 100, Duration::from_millis(20)));
+    assert!(!gate.acquire(50, 100, Duration::from_millis(20)));
+    gate.release(60);
+    assert_eq!(gate.queued(), 0);
+}
+
+#[test]
+fn only_pipeline_workers_wait_for_room_and_queue_cap_scales_with_commit() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(room_patience(), Duration::ZERO);
+    let worker = std::thread::spawn(|| {
+        waits_for_room();
+        room_patience()
+    });
+    assert_eq!(worker.join().unwrap(), ROOM_PATIENCE);
+    assert_eq!(room_patience(), Duration::ZERO);
+
+    assert_eq!(queue_cap(None), QUEUE_CAP);
+    assert_eq!(queue_cap(Some(64 * GIB)), QUEUE_CAP);
+    assert_eq!(queue_cap(Some(GIB)), GIB / 8);
+    assert_eq!(queue_cap(Some(0)), QUEUE_FLOOR);
 }

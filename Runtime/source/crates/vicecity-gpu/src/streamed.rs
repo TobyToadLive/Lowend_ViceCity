@@ -149,6 +149,13 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         .copied()
         .filter(|&(title, size)| title != 0 && size != 0)
         .collect();
+    // Cancel any queued/active E-core `DiscardVirtualMemory` overlapping newly
+    // placed ranges BEFORE `placed_pages` registers them (closes reuse race).
+    for &(title, size) in &chunks {
+        if let Some(end) = title.checked_add(size) {
+            cancel_give_up(title, end);
+        }
+    }
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
@@ -169,7 +176,73 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+struct DiscardState {
+    pending: std::collections::VecDeque<(usize, usize)>,
+    active: Option<(usize, usize)>,
+}
+
+static DISCARD_STATE: std::sync::Mutex<DiscardState> = std::sync::Mutex::new(DiscardState {
+    pending: std::collections::VecDeque::new(),
+    active: None,
+});
+static DISCARD_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static DISCARD_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn start_discard_worker() {
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("vicecity-streamed-discard".into())
+            .spawn(|| {
+                crate::host::background_thread();
+                loop {
+                    let range = {
+                        let mut st = DISCARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        let range = loop {
+                            if let Some(r) = st.pending.pop_front() {
+                                break r;
+                            }
+                            st = DISCARD_WAKE.wait(st).unwrap_or_else(|e| e.into_inner());
+                        };
+                        st.active = Some(range);
+                        range
+                    };
+                    give_up_now(&[range]);
+                    let mut st = DISCARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = None;
+                    DISCARD_DONE.notify_all();
+                }
+            });
+    });
+}
+
+fn cancel_give_up(start: usize, end: usize) {
+    let mut st = DISCARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending.retain(|&(a, b)| b <= start || a >= end);
+    while let Some((a, b)) = st.active {
+        if b <= start || a >= end {
+            break;
+        }
+        st = DISCARD_DONE.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Queues `pages` (title memory, committed; sorted, apart) to be discarded on
+/// the E-core background worker so `DiscardVirtualMemory` TLB shootdown IPIs
+/// never stall P-core placement/recording threads. [`released`] cancels any
+/// overlapping queued range and waits if active before the title can re-hand
+/// out the memory.
 fn give_up(pages: &[(usize, usize)]) {
+    if pages.is_empty() {
+        return;
+    }
+    start_discard_worker();
+    let mut st = DISCARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.pending.extend(pages.iter().copied());
+    DISCARD_WAKE.notify_one();
+}
+
+fn give_up_now(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{
         DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc,
     };
@@ -182,7 +255,7 @@ fn give_up(pages: &[(usize, usize)]) {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and
-        // which nothing reads here again (above).
+        // which nothing reads here again (cancelled before `released`).
         let done = unsafe { DiscardVirtualMemory(a as *mut _, len) } == 0;
         if done {
             discarded += len as u64;
@@ -228,6 +301,9 @@ pub enum Release {
 /// the title's function runs, so before the range can be handed out again.
 pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     let _zone = vicecity_tracy::zone_fine!("streamed: released");
+    // Cancel or wait for any deferred `DiscardVirtualMemory` touching this
+    // Window-A chunk before the pager can hand the address range out again.
+    cancel_give_up(title, title.saturating_add(size.max(1)));
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);

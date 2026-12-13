@@ -83,7 +83,6 @@ mod wanted_tests {
     fn frame_generation_turns_an_off_upscaler_into_native_dlss_or_fsr() {
         let half = 0.5f32.to_bits();
         let native = 1.0f32.to_bits();
-        // upscaler off + frame generation: DLSS at native size where it is ready, else FSR, else the title's own
         assert_eq!(
             with_frame_generation(OWN, half, true, |_| true),
             (DLSS, native)
@@ -96,7 +95,6 @@ mod wanted_tests {
             with_frame_generation(OWN, half, true, |_| false),
             (OWN, half)
         );
-        // nothing changes without frame generation, or with an upscaler chosen
         assert_eq!(
             with_frame_generation(OWN, half, false, |_| true),
             (OWN, half)
@@ -157,6 +155,12 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// targets of a half, a quarter and a sixteenth of the size rounding down
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
+
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked: tile 256 of a row wraps to tile 0 of another, so past pixel 4096
+/// no tile is lit (PR #6127).
+const MAX_TILES: i32 = 256;
 
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
@@ -239,6 +243,14 @@ pub fn missing(upscaler: u32, why: &str) {
     {
         let _ = slot.set(why.to_owned());
     }
+}
+
+/// Why `upscaler` cannot answer in this run, where [`missing`] was told.
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING
+        .get(upscaler.checked_sub(1)? as usize)?
+        .get()
+        .map(String::as_str)
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
@@ -365,6 +377,8 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -382,10 +396,38 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]), bounded to 4096 pixels
+/// a side ([`MAX_TILES`] * [`GRID`], PR #6127).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1703,6 +1745,39 @@ pub(crate) fn output_resource<'a>(
     crate::resource::host_resource(resource)
 }
 
+fn parse_reactive_mask(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn reactive_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_reactive_mask(std::env::var("VICECITY_REACTIVE_MASK").ok().as_deref()))
+}
+
+/// Converts `FfxApiResourceState` bits to legacy D3D12 resource state bits
+/// (`crate::fsr::legacy_state` parity) for `barriers::title_transition`.
+fn ffx_legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+        (crate::ffx::STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),  // pixel read
+        (1 << 4, 0x800), // copy source
+        (1 << 5, 0x400), // copy destination
+        (1 << 6, 0x200), // indirect argument
+        (1 << 8, 0x4),   // render target
+        (1 << 9, 0x10),  // depth attachment
+        (1 << 0, 0),     // common
+    ];
+    MAP.iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .fold(0, |s, (_, legacy)| s | legacy)
+}
+
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
@@ -1727,15 +1802,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
-    // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `FfxApiResource`: the resource first, 0x30 bytes each (`state: u32` at `+0x28`).
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) = (
+    let (color, depth, vectors, exposure, reactive, out) = (
         resource(0x18),
         resource(0x48),
         resource(0x78),
         resource(0xA8),
+        resource(0xD8),
         resource(0x138),
     );
+    let reactive_state: u32 = read(desc, 0xD8 + 0x28);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1758,6 +1835,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
+    }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1887,6 +1967,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        let use_reactive = reactive_mask_on();
+        let (reactive_moved, reactive_host) = if use_reactive && !reactive.is_null() {
+            let moved = if crate::resource::host_side(reactive).is_some()
+                && (reactive_state & crate::ffx::STATE_COMPUTE_READ) == 0
+            {
+                let from = ffx_legacy_state(reactive_state);
+                crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, 0x40);
+                Some(from)
+            } else {
+                None
+            };
+            (moved, input(list, reactive))
+        } else {
+            (None, None)
+        };
         let map = Map {
             params: feature.params as *mut Params,
             layout: ngx.layout,
@@ -1910,6 +2005,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if use_reactive {
+                map.set_resource(
+                    c"DLSS.Input.Bias.Current.Color.Mask",
+                    reactive_host.unwrap_or(std::ptr::null_mut()),
+                );
+                if reactive_host.is_some() {
+                    static REACTIVE_SAID: AtomicBool = AtomicBool::new(false);
+                    if !REACTIVE_SAID.swap(true, Relaxed) {
+                        tracing::info!("dlss: engine-native reactive mask (+0xD8) active");
+                    }
+                }
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1940,6 +2047,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(from) = reactive_moved {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, from);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1957,6 +2067,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    depth_state: read(
+                        desc,
+                        0x48 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
+                    vectors_state: read(
+                        desc,
+                        0x78 + std::mem::offset_of!(crate::ffx::Resource, state),
+                    ),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1990,10 +2108,50 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{
+        GRID, History, MAX_TILES, ffx_legacy_state, lit_scale, parse_negate_jitter, parse_preset,
+        parse_reactive_mask, scaled_size,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
+        scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [1.0, 0.77, 0.5] {
+                assert_eq!(lit_scale(width, height, scale), scale);
+            }
+        }
+        for (width, height) in [(5120, 1440), (5120, 2160), (7680, 2160)] {
+            for scale in [1.0, 0.77, 0.58, 1.0 / 3.0] {
+                let (w, h) = rendered(width, height, scale);
+                let tile = [(w - 1) / GRID, (h - 1) / GRID];
+                assert!(tile.iter().all(|&t| t < MAX_TILES));
+            }
+        }
+    }
+
+    #[test]
+    fn reactive_mask_switch_and_state_mapping() {
+        assert!(!parse_reactive_mask(None));
+        assert!(!parse_reactive_mask(Some("")));
+        assert!(!parse_reactive_mask(Some("0")));
+        assert!(!parse_reactive_mask(Some("off")));
+        for on in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert!(parse_reactive_mask(Some(on)), "{on:?}");
+        }
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_COMPUTE_READ), 0x40);
+        assert_eq!(ffx_legacy_state(crate::ffx::STATE_PIXEL_COMPUTE_READ), 0xC0);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

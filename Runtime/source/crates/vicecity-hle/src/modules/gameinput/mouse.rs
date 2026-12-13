@@ -9,12 +9,15 @@
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
-//! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
+//! - While captured, the OS cursor is centre-locked (`ClipCursor` 1├ù1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `VICECITY_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - `F11`: analog trigger keys for minigames that want a trigger held part of the
+//!   way (the safe drill): the move right / left keys raise and lower the left
+//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -88,6 +91,9 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+/// True while the current hold of the vehicle radio key started before `LB`,
+/// keeping D-pad Left latched so opening/stepping the radio wheel does not cut itself off.
+static RADIO_WHEEL_LATCH: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `VICECITY_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
@@ -163,6 +169,96 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Analog trigger keys, `F11` (off at each start), for minigames that want
+/// a trigger held part of the way, such as the safe drill, which wants both
+/// triggers held at different pressures. While on, each trigger is a level
+/// that stays where it is left: the move right / move left keys (every key or
+/// mouse button bound to them) raise and lower the left trigger, the D-pad
+/// up / down keys the right one. Those keys then move no stick and press no
+/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
+/// levels back to zero.
+static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
+
+/// The two levels of the analog trigger keys, and when they were last moved.
+struct TriggerLevels {
+    left: f32,
+    right: f32,
+    last: Option<Instant>,
+}
+
+const TRIGGERS_RELEASED: TriggerLevels = TriggerLevels {
+    left: 0.0,
+    right: 0.0,
+    last: None,
+};
+static TRIGGER_LEVELS: Mutex<TriggerLevels> = Mutex::new(TRIGGERS_RELEASED);
+
+/// `level` moved for `dt` seconds towards fully pressed (`dir` 1) or released
+/// (-1), a whole way taking `swing_ms`; `dir` 0 leaves it where it is.
+fn move_trigger_level(level: f32, dir: i32, dt: f32, swing_ms: f32) -> f32 {
+    (level + dir.signum() as f32 * dt * 1000.0 / swing_ms).clamp(0.0, 1.0)
+}
+
+/// Which way the held keys move the (left, right) trigger levels: 1 up,
+/// -1 down, 0 neither (no key, or both of a pair).
+fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32) {
+    let dpad = |bit: u32| {
+        cfg.buttons
+            .iter()
+            .any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
+    };
+    let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let left = pair(
+        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_left),
+    );
+    (left, pair(dpad(UP), dpad(DOWN)))
+}
+
+/// The (left, right) levels after a poll at `now` whose keys move them
+/// `dirs` ([`analog_trigger_dirs`]).
+fn step_trigger_levels(
+    s: &mut TriggerLevels,
+    dirs: (i32, i32),
+    now: Instant,
+    swing_ms: f32,
+) -> (f32, f32) {
+    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
+    let dt = s
+        .last
+        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32())
+        .min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
+/// This poll's (left, right) trigger levels of the analog trigger keys.
+fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
+    let dirs = analog_trigger_dirs(cfg, keys, mb);
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    step_trigger_levels(&mut s, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS)
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+fn toggle_analog_triggers() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+    let on = !ANALOG_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
+    *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = TRIGGERS_RELEASED;
+    // A sound tells on from off: nothing on screen does.
+    // SAFETY: plays a system sound asynchronously; no pointers.
+    unsafe {
+        MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+    }
+    tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
+    on
 }
 
 pub(crate) const MIN_SENS: f32 = 0.05;
@@ -2241,6 +2337,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RADIO_WHEEL_LATCH.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -2671,7 +2768,7 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
     }
 }
 
-/// Pins the OS cursor to a 1×1 clip at the client centre while captured.
+/// Pins the OS cursor to a 1├ù1 clip at the client centre while captured.
 /// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
@@ -2705,7 +2802,7 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
 /// (with Raw Input registered to `hwnd`), or `false` when releasing capture
 /// (`capture == false`) or when capture acquisition fails (`hwnd` is null,
-/// KB+M is disabled, or `RegisterRawInputDevices` fails — leaving any existing
+/// KB+M is disabled, or `RegisterRawInputDevices` fails ΓÇö leaving any existing
 /// capture owner undisturbed).
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
@@ -3072,7 +3169,7 @@ pub fn handle_window_message(
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F11 toggles the analog trigger keys, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0xC0
             /* the `/~ key */
@@ -3101,6 +3198,11 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if wparam == 0x7A
+                /* VK_F11 */
+                {
+                    toggle_analog_triggers();
+                    return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -3240,18 +3342,51 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     }
 }
 
+fn driving_active(
+    keyboard_driving: bool,
+    seat: crate::vehicle::Seat,
+    hud_menu: crate::mousehook::HudMenuState,
+) -> bool {
+    keyboard_driving && !hud_menu.blocks_vehicle_overrides() && seat == crate::vehicle::Seat::Driver
+}
+
+/// Returns whether the driving radio key (`Q` -> D-pad Left) stays active.
+/// If `radio_held` begins without `lb_held`, it latches active for that hold so
+/// the radio wheel stays open (`wheel_open` turns true) and pressing `Tab` (`LB`)
+/// while holding the radio key still steps stations without closing the wheel.
+/// When `LB` is already held with the radial wheel open, radio yields so `Tab + Q` sends `RB`.
+fn advance_radio_latch(
+    latched: &mut bool,
+    driving: bool,
+    wheel_open: bool,
+    radio_held: bool,
+    lb_held: bool,
+) -> bool {
+    if !driving || !radio_held {
+        *latched = false;
+        return driving && !(wheel_open && lb_held);
+    }
+    if !*latched && !lb_held {
+        *latched = true;
+    }
+    *latched || !(wheel_open && lb_held)
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     driving: bool,
     cinematic: bool,
+    yield_radio: bool,
     direct_active: bool,
 ) -> u32 {
-    // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
+    // Radio (`Q`) yields when `Tab + Q` is used inside an LB-opened radial wheel so it sends `RB`,
+    // while handbrake (`Space` -> `A`), lean (`Shift`/`Ctrl`), horn, and headlights remain active.
     let in_vehicle = driving;
+    let radio_active = in_vehicle && !yield_radio;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
+    // Space) acts as Xbox A handbrake instead of its on-foot binding ΓÇö yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
@@ -3262,11 +3397,11 @@ fn eval_buttons(
         .filter(|&&(vk, _)| {
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
+                // Horn / radio / headlights keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
                         || cfg.headlights_vks.contains(&vk)))
+                && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -3275,7 +3410,7 @@ fn eval_buttons(
             buttons |= LEFT_STICK;
         }
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        if radio_active && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
@@ -3305,10 +3440,8 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
-            || (in_vehicle
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+            || (in_vehicle && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+            || (radio_active && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -3343,15 +3476,16 @@ fn apply_driving_overrides(
     };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
+    // strobing the LB wheel; in Cinematic Camera (`SPEED 1 / 2 / 3 [RMB] [LMB]`)
+    // and while the radial wheel is open (`LT` / `RT` slot item cycling),
+    // RMB / LMB stay LT / RT directly alongside W / S.
+    if cinematic || radial_wheel_active {
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
         *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        if (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -3455,7 +3589,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    eval_buttons(&free, keys, mb_free, false, false, false, direct_active)
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -3567,7 +3701,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
 
     let mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
@@ -3589,8 +3723,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let driving = driving_active(crate::vehicle::keyboard_driving(), seat, hud_menu);
+    let flying = !hud_menu.blocks_vehicle_overrides()
+        && cfg.flight.any()
+        && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
@@ -3615,10 +3751,30 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let lb_held = cfg
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk));
+    let radio_held = any_bound_vk_held(keys, mb, &cfg.radio_vks);
+    let radio_active = {
+        let mut latched = RADIO_WHEEL_LATCH.load(Ordering::Relaxed);
+        let active = advance_radio_latch(&mut latched, driving, wheel_open, radio_held, lb_held);
+        RADIO_WHEEL_LATCH.store(latched, Ordering::Relaxed);
+        active
+    };
+    let yield_radio = driving && !radio_active;
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(
+            &cfg,
+            keys,
+            mb,
+            driving,
+            cinematic,
+            yield_radio,
+            direct_active,
+        )
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -3675,6 +3831,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+
+    // Analog trigger keys (F11): the triggers are the keys' levels, and the
+    // keys that move them press no D-pad and move no stick.
+    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        buttons &= !(UP | DOWN);
+        left_x = 0.0;
+        (left_trigger, right_trigger) = analog_trigger_levels(&cfg, keys, mb);
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -4157,20 +4321,32 @@ mod tests {
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
         assert_eq!(
-            eval_buttons(&b, &[ks(b'Q')], 0, false, false, false),
+            eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false),
             RIGHT_SHOULDER
         );
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'G')], 0, false, false, false, false),
+            0
+        );
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(b'G')], 0, true, false, false),
+            eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false),
             LEFT_STICK
         );
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false),
+            LEFT
+        );
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'H')], 0, false, false, false, false),
+            0
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false),
+            X
+        );
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4186,7 +4362,7 @@ mod tests {
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -4207,23 +4383,32 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
         assert_eq!(
-            eval_buttons(&b, &[], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[], MB_MIDDLE, false, false, false, false),
             RIGHT_SHOULDER
         );
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(
-            eval_buttons(&b, &[ks(b'G')], 0, true, false, false),
+            eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false),
+            A
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'G')], 0, true, false, false, false),
             LEFT_STICK
         );
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false),
+            LEFT
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'H')], 0, true, false, false, false),
+            X
+        );
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4237,6 +4422,110 @@ mod tests {
         let (x, y) = walk_stick(0.0, -1.0, 0.4);
         assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
         assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_trigger_level_moves_at_the_swing_rate_and_stays_where_it_is_left() {
+        // An 800 ms swing: a key held 0.4 s takes a released trigger half way.
+        assert!((move_trigger_level(0.0, 1, 0.4, 800.0) - 0.5).abs() < 1e-6);
+        assert!((move_trigger_level(0.5, -1, 0.2, 800.0) - 0.25).abs() < 1e-6);
+        // Never past fully pressed, never below released.
+        assert_eq!(move_trigger_level(0.9, 1, 0.4, 800.0), 1.0);
+        assert_eq!(move_trigger_level(0.1, -1, 0.4, 800.0), 0.0);
+        // No key held: the level stays where it was left.
+        assert_eq!(move_trigger_level(0.37, 0, 0.5, 800.0), 0.37);
+    }
+
+    #[test]
+    fn analog_trigger_keys_follow_the_move_and_dpad_bindings() {
+        let dirs = |cfg: &Bindings, held: &[u8]| {
+            let keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
+            analog_trigger_dirs(cfg, &keys, 0)
+        };
+        let cfg = build_bindings(&HashMap::new());
+        assert_eq!(dirs(&cfg, &[b'D']), (1, 0));
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[0x26]), (0, 1)); // Up
+        assert_eq!(dirs(&cfg, &[0x28]), (0, -1)); // Down
+        // Both keys of a pair cancel out; other keys move nothing.
+        assert_eq!(dirs(&cfg, &[b'A', b'D']), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        // No key: nothing moves (and none is reported while the window lacks
+        // the focus: `keys()` is empty then).
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        // The two pairs at once, each its own way; one pair cancelled while
+        // the other moves.
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
+        // Rebound keys move the levels instead.
+        let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
+        let cfg = build_bindings(&parse_ini_text(rebound));
+        assert_eq!(dirs(&cfg, &[b'L', b'I']), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'J', b'K']), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+        // A D-pad direction bound to a mouse button: that button moves the
+        // right level.
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        // A movement direction bound to a mouse button: that button moves the
+        // left level, as on the D-pad side.
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+        // Every key listed for a direction moves it; an unbound one, nothing.
+        let cfg = build_bindings(&parse_ini_text("move_left = A, NUM4\nmove_right = none\n"));
+        assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        // The first poll only starts the clock.
+        assert_eq!(
+            step_trigger_levels(&mut s, (1, 1), at(0), 800.0),
+            (0.0, 0.0)
+        );
+        // Both pairs held: each level rises at the swing rate (an 800 ms
+        // swing, 100 ms polls: an eighth a poll).
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        // Both keys of the left pair held: it stays, the right one goes on.
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        // Opposite ways at once.
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // No key (as while the window lacks the focus): both stay where they
+        // were left, however long that lasts.
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // A key held again after such a gap moves its level 0.1 s worth at
+        // most.
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        // Released and fully pressed are the ends.
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
     }
 
     #[test]
@@ -4497,11 +4786,11 @@ mod tests {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
         assert_eq!(
-            eval_buttons(&def, &[ks(0x14)], 0, false, false, false),
+            eval_buttons(&def, &[ks(0x14)], 0, false, false, false, false),
             LEFT_STICK | RIGHT_STICK
         );
         assert_eq!(
-            eval_buttons(&def, &[], MB_X1, false, false, false),
+            eval_buttons(&def, &[], MB_X1, false, false, false, false),
             LEFT_SHOULDER
         );
 
@@ -4509,11 +4798,11 @@ mod tests {
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(
-            eval_buttons(&b, &[], MB_X1, false, false, false),
+            eval_buttons(&b, &[], MB_X1, false, false, false, false),
             LEFT_STICK | RIGHT_STICK
         );
         assert_eq!(
-            eval_buttons(&b, &[], MB_X2, false, false, false),
+            eval_buttons(&b, &[], MB_X2, false, false, false, false),
             RIGHT_SHOULDER
         );
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
@@ -4532,18 +4821,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), 0);
     }
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -4562,7 +4851,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false, false);
         assert_ne!(
             buttons & A,
             0,
@@ -4655,7 +4944,7 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(
             &cfg,
@@ -4682,25 +4971,28 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
         assert_eq!(
-            eval_buttons(&cfg, &space_and_g, 0, true, false, false),
+            eval_buttons(&cfg, &space_and_g, 0, true, false, false, false),
             A | X
         );
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(
-            eval_buttons(&mb_cfg, &[], MB_X1, false, false, false),
+            eval_buttons(&mb_cfg, &[], MB_X1, false, false, false, false),
             LEFT_SHOULDER
         );
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(
+            eval_buttons(&mb_cfg, &[], MB_X1, true, false, false, false),
+            A
+        );
     }
 
     #[test]
@@ -4964,9 +5256,12 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
         assert_eq!(
-            eval_buttons(&b, &[ks(b'Q')], 0, false, false, false),
+            eval_buttons(&b, &[ks(0x68)], 0, false, false, false, false),
+            UP
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, false, false, false, false),
             RIGHT_SHOULDER
         );
     }
@@ -5032,8 +5327,8 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false, true), 0);
         use vicecity_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
@@ -5041,11 +5336,11 @@ mod tests {
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
         assert_eq!(
-            eval_buttons(&d, &[], MB_X1, false, false, true),
+            eval_buttons(&d, &[], MB_X1, false, false, false, true),
             LEFT_SHOULDER
         );
         assert_eq!(
-            eval_buttons(&d, &[], MB_X2, false, false, true),
+            eval_buttons(&d, &[], MB_X2, false, false, false, true),
             RIGHT_SHOULDER
         );
     }
@@ -6151,5 +6446,168 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn eval_buttons_yields_vehicle_overrides_while_radial_wheel_is_open() {
+        let mut b = default_bindings();
+        b.horn_vks = vec![b'G'];
+        b.radio_vks = vec![b'Q'];
+        b.headlights_vks = vec![b'H'];
+        // Driving with wheel closed: Q sends D-pad Left, G horn, H headlights, Space handbrake, Shift lean suppressed.
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, false, false, false),
+            LEFT
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x20)], 0, true, false, false, false),
+            A
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x10)], 0, true, false, false, false),
+            0
+        );
+        // Driving with wheel open (#2773): Q yields radio so Tab + Q sends RB,
+        // while Space keeps handbrake (A), G/H keep horn/headlights, and Shift stays suppressed for lean.
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09), ks(b'Q')], 0, true, false, true, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x20)], 0, true, false, true, false),
+            A
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'G')], 0, true, false, true, false),
+            LEFT_STICK
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'H')], 0, true, false, true, false),
+            X
+        );
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x10)], 0, true, false, true, false),
+            0
+        );
+    }
+
+    #[test]
+    fn driving_active_yields_when_menu_or_shop_is_open() {
+        use crate::mousehook::HudMenuState;
+        use crate::vehicle::Seat;
+        assert!(driving_active(true, Seat::Driver, HudMenuState::Closed));
+        assert!(driving_active(
+            true,
+            Seat::Driver,
+            HudMenuState::Unavailable
+        ));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Open));
+        assert!(!driving_active(true, Seat::Driver, HudMenuState::Unknown));
+        assert!(!driving_active(false, Seat::Driver, HudMenuState::Closed));
+        assert!(!driving_active(true, Seat::None, HudMenuState::Closed));
+    }
+
+    #[test]
+    fn apply_driving_overrides_preserves_triggers_and_lean_while_radial_wheel_is_open() {
+        let cfg = default_bindings();
+        let keys_w = [ks(b'W')];
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 1.0, 0.25);
+        apply_driving_overrides(
+            &cfg,
+            &keys_w,
+            MB_LEFT | MB_RIGHT,
+            true,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!(
+            lt, 1.0,
+            "RMB (LT) must stay active for radial wheel item cycling while driving"
+        );
+        assert_eq!(
+            rt, 1.0,
+            "LMB/W (RT) must stay active while radial wheel is open"
+        );
+        assert_eq!(
+            buttons & RIGHT_SHOULDER,
+            0,
+            "LMB must not fire RB while radial wheel is open"
+        );
+        assert!(
+            ly.abs() < 1e-6,
+            "holding W must not leak into left_y while radial wheel is open"
+        );
+
+        let keys_shift = [ks(b'W'), ks(0x10)];
+        let (mut buttons2, mut lt2, mut rt2, mut ly2) = (0u32, 1.0, 1.0, 0.25);
+        apply_driving_overrides(
+            &cfg,
+            &keys_shift,
+            MB_LEFT | MB_RIGHT,
+            true,
+            false,
+            &mut buttons2,
+            &mut lt2,
+            &mut rt2,
+            &mut ly2,
+        );
+        assert_eq!(
+            ly2, 1.0,
+            "Shift lean override must still apply while radial wheel is open"
+        );
+    }
+
+    #[test]
+    fn radio_latch_keeps_radio_wheel_open_and_yields_to_lb_radial_wheel() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut b = default_bindings();
+        b.radio_vks = vec![b'Q'];
+
+        let mut latched = false;
+        // 1. Press Q at the wheel: latches active, sends D-pad Left.
+        let r1 = advance_radio_latch(&mut latched, true, false, true, false);
+        assert!(latched && r1);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, false, !r1, false),
+            LEFT
+        );
+
+        // 2. Radio wheel opens (`wheel_open = true`) while Q stays held: Q keeps sending D-pad Left.
+        let r2 = advance_radio_latch(&mut latched, true, true, true, false);
+        assert!(latched && r2);
+        assert_eq!(
+            eval_buttons(&b, &[ks(b'Q')], 0, true, false, !r2, false),
+            LEFT
+        );
+
+        // 3. Pressing Tab (LB) while still holding Q keeps D-pad Left latched so Tab steps stations.
+        let r3 = advance_radio_latch(&mut latched, true, true, true, true);
+        assert!(latched && r3);
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09), ks(b'Q')], 0, true, false, !r3, false),
+            LEFT | LEFT_SHOULDER
+        );
+
+        // 4. Releasing Q clears the latch.
+        let r4 = advance_radio_latch(&mut latched, true, true, false, true);
+        assert!(!latched && !r4);
+
+        // 5. Holding Tab (LB) with radial wheel open then pressing Q yields radio -> RB (#2773).
+        let r5 = advance_radio_latch(&mut latched, true, true, true, true);
+        assert!(!latched && !r5);
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09), ks(b'Q')], 0, true, false, !r5, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+
+        // 6. discard_motion clears RADIO_WHEEL_LATCH.
+        RADIO_WHEEL_LATCH.store(true, Ordering::Relaxed);
+        discard_motion();
+        assert!(!RADIO_WHEEL_LATCH.load(Ordering::Relaxed));
     }
 }

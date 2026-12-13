@@ -75,12 +75,62 @@ const TITLE: [Words; 25] = [
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+/// Minimum anisotropy applied to static plain anisotropic (`0x55`,
+/// non-comparison, non-MIN/MAX reduction) samplers.
+pub(crate) const STATIC_AF: u32 = 16;
+
+/// Effective `MaxAnisotropy` for a static sampler: upgrades plain
+/// `D3D12_FILTER_ANISOTROPIC` (`0x55`) samplers to at least [`STATIC_AF`] (`16`),
+/// leaving point, linear, comparison (`0xD5`), and MIN/MAX reduction samplers untouched.
+pub(crate) const fn effective_anisotropy(filter: u32, max_anisotropy: u32) -> u32 {
+    if filter == D3D12_FILTER_ANISOTROPIC.0 as u32 {
+        let clamped = if max_anisotropy < 1 {
+            1
+        } else if max_anisotropy > 16 {
+            16
+        } else {
+            max_anisotropy
+        };
+        if clamped < STATIC_AF {
+            STATIC_AF
+        } else {
+            clamped
+        }
+    } else {
+        max_anisotropy
+    }
+}
+
+const fn effective_words(mut w: Words) -> Words {
+    w[5] = effective_anisotropy(w[0], w[5]);
+    w
+}
+
+/// The distinct effective samplers of [`TITLE`] in priming order, after
+/// upgrading plain anisotropic (`0x55`) entries to [`STATIC_AF`] (`16x`).
+/// Deduplicating in order prevents NVIDIA's driver from collapsing duplicate
+/// primed samplers (e.g. original `4x` and `8x` clamp entries) and shifting
+/// subsequent slots relative to `made.samplers`.
+fn primed_title() -> Vec<Words> {
+    let mut out = Vec::with_capacity(TITLE.len());
+    for &w in &TITLE {
+        let eff = effective_words(w);
+        if !out.contains(&eff) {
+            out.push(eff);
+        }
+    }
+    out
+}
+
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
 /// when a release must pass over the blobs with static samplers written
 /// before it on native Windows NVIDIA, without touching the serialized root
 /// signatures or the driver's own shader cache. The old blobs stay on disk
 /// under names no longer asked for.
-const GENERATION: u32 = 1;
+///
+/// Generation 2 upgrades static plain anisotropic (`0x55`) samplers to 16x AF
+/// and deduplicates the resulting primed table (`25 -> 24` distinct entries).
+const GENERATION: u32 = 2;
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
@@ -101,8 +151,9 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let primed = primed_title();
+    let mut roots = Vec::with_capacity(primed.len());
+    for w in &primed {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
@@ -119,10 +170,11 @@ pub(crate) fn prime(device: &ID3D12Device) {
     }
     tracing::info!(
         samplers = roots.len(),
+        static_af = STATIC_AF,
         "static samplers: made first, in a fixed order (NVIDIA)"
     );
     let _ = MADE.set(Mutex::new(Made {
-        samplers: TITLE.to_vec(),
+        samplers: primed,
         _roots: roots,
     }));
 }
@@ -165,6 +217,7 @@ fn places_in(
     run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
 ) -> Vec<u8> {
+    let primed = primed_title();
     let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
         let w = words(s);
@@ -174,7 +227,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        places.push((place as u32, (primed.get(place) != Some(&w)).then(&run)));
     }
     encode(&places)
 }
@@ -218,7 +271,8 @@ pub(crate) fn identity() -> &'static [u8] {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
+    let primed = primed_title();
+    if made.samplers.starts_with(&primed) {
         b"title places"
     } else {
         b"this run's places"
@@ -246,7 +300,7 @@ fn nvidia(device: &ID3D12Device) -> bool {
 
 fn words(s: &StaticSampler) -> Words {
     let [u, v, w] = s.address;
-    [
+    effective_words([
         s.filter,
         u,
         v,
@@ -257,7 +311,7 @@ fn words(s: &StaticSampler) -> Words {
         s.border,
         s.min_lod.to_bits(),
         s.max_lod.to_bits(),
-    ]
+    ])
 }
 
 /// A root signature with the one static sampler `w`.
@@ -315,6 +369,64 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    #[test]
+    fn static_16x_af_upgrades_only_plain_anisotropic_and_deduplicates_primed_table() {
+        // Plain anisotropic (`0x55`) upgrades to 16x regardless of original 2x/4x/8x.
+        assert_eq!(effective_anisotropy(0x55, 2), 16);
+        assert_eq!(effective_anisotropy(0x55, 4), 16);
+        assert_eq!(effective_anisotropy(0x55, 8), 16);
+        assert_eq!(effective_anisotropy(0x55, 16), 16);
+        // Point (`0x0`), linear (`0x14`/`0x15`), comparison (`0x95`/`0xD5`), and MIN/MAX (`0x155`/`0x1D5`) stay untouched.
+        for (filter, aniso) in [
+            (0x0, 1),
+            (0x14, 1),
+            (0x15, 1),
+            (0x95, 1),
+            (0xD5, 4),
+            (0x155, 4),
+            (0x1D5, 4),
+        ] {
+            assert_eq!(
+                effective_anisotropy(filter, aniso),
+                aniso,
+                "filter={filter:#x}"
+            );
+        }
+        let primed = primed_title();
+        let distinct: std::collections::HashSet<_> = primed.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            primed.len(),
+            "primed table must have no duplicate static samplers"
+        );
+        // TITLE[16] (4x clamp) and TITLE[17] (8x clamp) merge into one 16x clamp entry.
+        assert_eq!(primed.len(), TITLE.len() - 1);
+        for w in &primed {
+            if w[0] == 0x55 {
+                assert_eq!(w[5], 16);
+            }
+        }
+        // Every raw TITLE sampler (including original 2x/4x/8x) resolves to a primed place with zero unlisted fallbacks.
+        let mut made = primed.clone();
+        for w in &TITLE {
+            let expected_place = primed
+                .iter()
+                .position(|p| *p == effective_words(*w))
+                .expect("in primed");
+            let encoded = places_in(
+                &mut made,
+                &[sampler(w)],
+                || unreachable!("listed sampler must not use run id"),
+                |_| unreachable!("listed sampler must not be unlisted"),
+            );
+            let mut want = b"sampler places".to_vec();
+            want.extend(GENERATION.to_le_bytes());
+            want.extend((expected_place as u32).to_le_bytes());
+            assert_eq!(encoded, want);
+        }
+        assert_eq!(made.len(), primed.len());
     }
 
     /// A blob written by vicecity 1.2.2 to 1.2.6-rc.1 was named by
@@ -388,9 +500,10 @@ mod tests {
             run_id
         };
         let made_now = Cell::new(0);
-        let mut made = TITLE.to_vec();
+        let primed = primed_title();
+        let mut made = primed.clone();
 
-        for (i, w) in TITLE.iter().enumerate() {
+        for (i, w) in primed.iter().enumerate() {
             let now = places_in(&mut made, &[sampler(w)], run, |_| {
                 made_now.set(made_now.get() + 1)
             });
@@ -401,7 +514,7 @@ mod tests {
         }
         let two = places_in(
             &mut made,
-            &[sampler(&TITLE[3]), sampler(&TITLE[5])],
+            &[sampler(&primed[3]), sampler(&primed[5])],
             run,
             |_| unreachable!(),
         );
@@ -419,35 +532,35 @@ mod tests {
         );
         assert_eq!(
             (runs.get(), made_now.get(), made.len()),
-            (0, 0, TITLE.len())
+            (0, 0, primed.len())
         );
 
-        let mut other = TITLE[0];
+        let mut other = primed[0];
         other[4] = 0.25f32.to_bits();
         let first = places_in(
             &mut made,
-            &[sampler(&TITLE[2]), sampler(&other)],
+            &[sampler(&primed[2]), sampler(&other)],
             run,
             |w| {
                 assert_eq!(*w, other);
                 made_now.set(made_now.get() + 1);
             },
         );
-        let mut own = tag(&[2, TITLE.len() as u32]);
+        let mut own = tag(&[2, primed.len() as u32]);
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
         assert_eq!(
-            (runs.get(), made_now.get(), made.len(), made[TITLE.len()]),
-            (1, 1, TITLE.len() + 1, other)
+            (runs.get(), made_now.get(), made.len(), made[primed.len()]),
+            (1, 1, primed.len() + 1, other)
         );
         let again = places_in(
             &mut made,
-            &[sampler(&TITLE[2]), sampler(&other)],
+            &[sampler(&primed[2]), sampler(&other)],
             run,
             |_| unreachable!(),
         );
         assert_eq!(again, first);
-        assert_eq!((runs.get(), made.len()), (2, TITLE.len() + 1));
+        assert_eq!((runs.get(), made.len()), (2, primed.len() + 1));
 
         let none = places_in(&mut made, &[], run, |_| unreachable!());
         assert!(none.is_empty());
@@ -472,7 +585,8 @@ mod tests {
         }
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
-        for (i, w) in TITLE.iter().enumerate() {
+        let primed = primed_title();
+        for (i, w) in primed.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(
                 name,

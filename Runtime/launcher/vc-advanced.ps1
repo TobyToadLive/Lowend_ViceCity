@@ -61,6 +61,7 @@ function Read-VcSettingsFile([string]$Path) {
 # comment. Throws when the key is not in the file or the value would break the line. Returns $true.
 function Set-VcSettingsValue([string]$Path, [string]$Key, [string]$Value) {
     if ($Value -match '[\r\n]') { throw 'a value can not hold a line break' }
+    if (Get-Command Backup-VcSettings -ErrorAction SilentlyContinue) { [void](Backup-VcSettings $Path) }      # one backup (settings.ini.launcher.bak) before the launcher first changes a file
     $enc = New-Object Text.UTF8Encoding($false)
     $bytes = [IO.File]::ReadAllBytes($Path); $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
     $text = $enc.GetString($bytes); if ($bom) { $text = $text.Substring(1) }

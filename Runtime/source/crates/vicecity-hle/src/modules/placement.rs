@@ -279,9 +279,39 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         vicecity_gpu::on_frame_thread(frame_thread);
+        if slow_to().is_some() {
+            vicecity_gpu::on_background_thread(slow_thread);
+        }
         #[cfg(feature = "diagnostics")]
         vicecity_gpu::on_report(report);
     }
+}
+
+/// The host's background/efficiency cores (`allowed & !bound`): E-cores on
+/// hybrid CPUs (e.g. `12-15` on `i7-13620H`), where background streaming,
+/// decompression, audio decode, and compaction workers run without preempting
+/// P-core title & recording threads.
+fn slow_to() -> Option<usize> {
+    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let fast = bound_to()?;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let slow = allowed & !fast;
+        if slow == 0 {
+            return None;
+        }
+        tracing::info!(
+            slow = listed(slow as u64),
+            "thread placement: background workers (dstorage, XMA, texture/mip/reaper/pipeline helpers) \
+             are steered to efficiency cores so P-core recording threads run uncontended"
+        );
+        Some(slow)
+    })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -369,6 +399,14 @@ pub fn title_thread() {
 /// (`vicecity_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Binds the calling background/worker thread strictly to efficiency cores
+/// (`slow_to`), if the host has distinct efficiency cores.
+pub fn slow_thread() {
+    let Some(mask) = slow_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The report's line, when threads were bound since the last one.

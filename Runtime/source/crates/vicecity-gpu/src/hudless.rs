@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -37,11 +37,18 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `vicecity-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Pure decision for [`wanted`]: frame generation must be active, not opted out
+/// via `VICECITY_FG_HUDLESS=0`, and NOT `Generator::Mvfg` (which consumes `kept`
+/// directly and never reads hudless copies, avoiding ~48 MB dead VRAM + ~0.2 ms GPU).
+#[inline]
+fn wanted_for(off: bool, generated_each: u32, running: Option<crate::dlssfg::Generator>) -> bool {
+    !off && generated_each != 0 && running != Some(crate::dlssfg::Generator::Mvfg)
+}
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `VICECITY_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on (`crate::dlssfg`), the active generator actually
+/// consumes hudless inputs (DLSS / FSR / DittoSR, NOT MVFG), and the capture
+/// has not been switched off with `VICECITY_FG_HUDLESS=0`.
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
@@ -55,7 +62,11 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: VICECITY_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    wanted_for(
+        OFF.load(Ordering::Relaxed),
+        crate::dlssfg::generated_each(),
+        crate::dlssfg::running(),
+    )
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -63,29 +74,171 @@ pub(crate) fn wanted() -> bool {
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// Number of textures in the hudless copy ring when uncapped (`VICECITY_FG_FENCE_CAP=0`).
+/// Six slots give headroom for recording lists, submitted lists awaiting present,
+/// and presents whose GPU read has not retired yet.
+pub(crate) const HUD_RING: usize = 6;
+/// Ring size under `VICECITY_FG_FENCE_CAP=1` (default): in-flight GPU work is
+/// bounded to 1 real frame, so 3 slots keep `HUD_BUSY == 0` while saving ~24 MB VRAM.
+pub(crate) const HUD_RING_CAPPED: usize = 3;
+
+#[inline]
+fn active_ring_slots(fence_cap: bool) -> usize {
+    if fence_cap { HUD_RING_CAPPED } else { HUD_RING }
+}
+
+/// A copy of the colour without the interface paired with an active lease on
+/// its ring slot. The slot stays busy while any clone of this handle is alive
+/// (in pending copies, submitted copies, or retired GPU resources of a present).
+#[derive(Clone)]
+pub(crate) struct CopyLease<T> {
+    pub(crate) texture: T,
+    _lease: Arc<()>,
+}
+
+pub(crate) type HudlessCopy = CopyLease<ID3D12Resource>;
+
+struct RingSlot<T> {
+    texture: T,
+    lease: Weak<()>,
+}
+
+struct RingSet<T> {
+    size: [u32; 2],
+    format: i32,
+    slots: Vec<RingSlot<T>>,
+}
+
 /// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
+struct Copied<T> {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    copy: CopyLease<T>,
 }
 
-/// The copies recorded in lists not submitted yet, and those submitted and
-/// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
-static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+/// Single-lock ring state holding the allocated texture slots together with
+/// pending and submitted copies.
+struct HudlessRing<T> {
+    set: Option<RingSet<T>>,
+    pending: Vec<Copied<T>>,
+    submitted: Vec<Copied<T>>,
+}
+
+impl<T: Clone> HudlessRing<T> {
+    const fn new() -> Self {
+        Self {
+            set: None,
+            pending: Vec::new(),
+            submitted: Vec::new(),
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        size: [u32; 2],
+        format: i32,
+        id: u64,
+        ring_slots: usize,
+        alloc: impl FnOnce(usize) -> Option<Vec<T>>,
+    ) -> Option<CopyLease<T>> {
+        if ring_slots == 0 {
+            return None;
+        }
+        if self
+            .set
+            .as_ref()
+            .is_none_or(|s| s.size != size || s.format != format || s.slots.len() != ring_slots)
+        {
+            let textures = alloc(ring_slots)?;
+            if textures.len() != ring_slots {
+                return None;
+            }
+            self.set = Some(RingSet {
+                size,
+                format,
+                slots: textures
+                    .into_iter()
+                    .map(|texture| RingSlot {
+                        texture,
+                        lease: Weak::new(),
+                    })
+                    .collect(),
+            });
+        }
+        let slots = &mut self.set.as_mut()?.slots;
+        let len = slots.len();
+        for i in 0..len {
+            let pick = (id as usize + i) % len;
+            if slots[pick].lease.strong_count() == 0 {
+                let lease = Arc::new(());
+                slots[pick].lease = Arc::downgrade(&lease);
+                return Some(CopyLease {
+                    texture: slots[pick].texture.clone(),
+                    _lease: lease,
+                });
+            }
+        }
+        None
+    }
+
+    fn acquire_or_busy(
+        &mut self,
+        size: [u32; 2],
+        format: i32,
+        id: u64,
+        ring_slots: usize,
+        busy: &AtomicU64,
+        alloc: impl FnOnce(usize) -> Option<Vec<T>>,
+    ) -> Option<CopyLease<T>> {
+        let copy = self.acquire(size, format, id, ring_slots, alloc);
+        if copy.is_none() {
+            busy.fetch_add(1, Ordering::Relaxed);
+        }
+        copy
+    }
+
+    fn record_pending(&mut self, id: u64, target: usize, copy: CopyLease<T>) {
+        self.pending.retain(|c| id.saturating_sub(c.id) < 16);
+        self.pending.push(Copied { id, target, copy });
+    }
+
+    fn submitted(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let Some(i) = self.pending.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let copied = self.pending.swap_remove(i);
+        if self.submitted.len() >= 8 {
+            self.submitted.remove(0);
+        }
+        self.submitted.push(copied);
+    }
+
+    fn cancel(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(i) = self.pending.iter().position(|c| c.id == id) {
+            self.pending.swap_remove(i);
+        }
+    }
+
+    fn presented(&mut self, shown_addr: usize) -> Option<CopyLease<T>> {
+        let first = self
+            .submitted
+            .iter()
+            .position(|c| c.target == shown_addr)
+            .map(|i| self.submitted.remove(i));
+        self.submitted.retain(|c| c.target != shown_addr);
+        first.map(|c| c.copy)
+    }
+}
+
+static HUD_RING_STATE: Mutex<HudlessRing<ID3D12Resource>> = Mutex::new(HudlessRing::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-/// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
-struct HudlessTextures {
-    size: [u32; 2],
-    format: i32,
-    textures: [ID3D12Resource; 4],
-}
-
-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -199,20 +352,13 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(&copy.texture, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep(&copy.texture);
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied {
-        id,
-        target: shown,
-        texture: copy,
-    });
-    drop(pending);
+    lock(&HUD_RING_STATE).record_pending(id, shown, copy);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -231,12 +377,11 @@ pub(crate) fn before_target_draw(
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// One of the [`HUD_RING`] textures the colour without the interface is copied
+/// to (the first of them, from `id` on, whose GPU-read lease is inactive), made
+/// like `target` in the swap chain's format; `None` if `target` is no plain 2D
+/// texture of a format that is shown, or all [`HUD_RING`] slots are in use.
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<HudlessCopy> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -258,73 +403,40 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot
-        .as_ref()
-        .is_none_or(|t| t.size != size || t.format != format.0)
-    {
+    let ring_slots = active_ring_slots(crate::dlssfg::fg_fence_cap_enabled());
+    let mut ring = lock(&HUD_RING_STATE);
+    ring.acquire_or_busy(size, format.0, id, ring_slots, &HUD_COUNTS[HUD_BUSY], |n| {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
+        (0..n)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures {
-            size,
-            format: format.0,
-            textures,
-        });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending
-            .iter()
-            .chain(submitted.iter())
-            .any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
-    }
-    drop((pending, submitted));
-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-    None
+            .collect::<Option<Vec<_>>>()
+    })
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
 /// is submitted (in submission order, before the present that follows it).
 pub(crate) fn submitted(id: u64) {
-    if id == 0 {
-        return;
-    }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
-        if submitted.len() >= 8 {
-            submitted.remove(0);
-        }
-        submitted.push(copied);
+    lock(&HUD_RING_STATE).submitted(id);
+}
+
+/// Cancels a pending copy `id` when its recording list is reset or dropped
+/// without being submitted, freeing its ring slot immediately.
+pub(crate) fn cancel(id: u64) {
+    if id != 0 {
+        lock(&HUD_RING_STATE).cancel(id);
     }
 }
 
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
-/// if any, is the frame's colour without the interface. Called for every
-/// present, frame generation or not: a copy is never left for a later
-/// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// if any, is the frame's colour without the interface with an active lease on
+/// its ring slot until dropped (typically in `dlssfg::present`'s retirement).
+/// Called for every present, frame generation or not: a copy is never left for
+/// a later frame's present to take.
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<HudlessCopy> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN
         .iter()
@@ -333,12 +445,7 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
             .store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted
-        .iter()
-        .position(|c| c.target == shown_addr)
-        .map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let first = lock(&HUD_RING_STATE).presented(shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -363,5 +470,163 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyLease, HUD_RING, HUD_RING_CAPPED, HudlessRing, active_ring_slots, wanted_for};
+    use crate::dlssfg::Generator;
+
+    fn make_ring() -> HudlessRing<u32> {
+        HudlessRing::new()
+    }
+
+    fn alloc_with(start: u32) -> impl FnOnce(usize) -> Option<Vec<u32>> {
+        move |n| Some((0..n).map(|i| start + i as u32).collect())
+    }
+
+    #[test]
+    fn wanted_is_false_for_mvfg_and_ring_shrinks_under_fence_cap() {
+        assert!(!wanted_for(false, 1, Some(Generator::Mvfg)));
+        assert!(!wanted_for(false, 0, Some(Generator::Dlss)));
+        assert!(!wanted_for(true, 1, Some(Generator::Dlss)));
+        assert!(wanted_for(false, 1, Some(Generator::Dlss)));
+        assert!(wanted_for(false, 1, Some(Generator::Fsr)));
+        assert!(wanted_for(false, 1, Some(Generator::Ditto)));
+        assert_eq!(active_ring_slots(true), HUD_RING_CAPPED);
+        assert_eq!(HUD_RING_CAPPED, 3);
+        assert_eq!(active_ring_slots(false), HUD_RING);
+    }
+
+    #[test]
+    fn active_lease_blocks_slot_reuse_until_dropped() {
+        let mut ring = make_ring();
+        let copy1 = ring
+            .acquire([1920, 1080], 28, 1, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!(copy1.texture, 11);
+        ring.record_pending(1, 0xA, copy1);
+        ring.submitted(1);
+
+        let present_copy = ring.presented(0xA).unwrap();
+        assert_eq!(present_copy.texture, 11);
+        let retired_hold: CopyLease<u32> = present_copy.clone();
+        drop(present_copy);
+
+        // Even after presented() returned and the local copy was dropped,
+        // the retired GPU hold keeps slot 1 (texture 11) busy.
+        let copy2 = ring
+            .acquire([1920, 1080], 28, 1, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!(copy2.texture, 12);
+
+        drop(copy2);
+        drop(retired_hold);
+
+        let copy3 = ring
+            .acquire([1920, 1080], 28, 1, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!(copy3.texture, 11);
+    }
+
+    #[test]
+    fn ring_exhaustion_returns_none_until_a_lease_is_released() {
+        for slots in [HUD_RING_CAPPED, HUD_RING] {
+            let mut ring = make_ring();
+            let busy = std::sync::atomic::AtomicU64::new(0);
+            let mut leases = Vec::new();
+            for id in 0..slots as u64 {
+                leases.push(
+                    ring.acquire_or_busy([1920, 1080], 28, id, slots, &busy, alloc_with(10))
+                        .unwrap(),
+                );
+            }
+            assert!(
+                ring.acquire_or_busy([1920, 1080], 28, 0, slots, &busy, alloc_with(10))
+                    .is_none()
+            );
+            assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+            let freed_tex = leases.remove(2).texture;
+            let reused = ring
+                .acquire_or_busy([1920, 1080], 28, 0, slots, &busy, alloc_with(10))
+                .unwrap();
+            assert_eq!(reused.texture, freed_tex);
+            assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn resize_replaces_ring_safely_while_old_leases_remain_valid() {
+        let mut ring = make_ring();
+        let old = ring
+            .acquire([1920, 1080], 28, 0, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!(old.texture, 10);
+
+        let new_copy = ring
+            .acquire([2560, 1440], 28, 0, HUD_RING, alloc_with(100))
+            .unwrap();
+        assert_eq!(new_copy.texture, 100);
+        assert_eq!(old.texture, 10);
+
+        drop(old);
+        let next = ring
+            .acquire([2560, 1440], 28, 0, HUD_RING, alloc_with(100))
+            .unwrap();
+        assert_eq!(next.texture, 101);
+    }
+
+    #[test]
+    fn presented_discards_extra_submitted_copies_for_same_target() {
+        let mut ring = make_ring();
+        let first = ring
+            .acquire([1920, 1080], 28, 0, HUD_RING, alloc_with(10))
+            .unwrap();
+        let second = ring
+            .acquire([1920, 1080], 28, 1, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!((first.texture, second.texture), (10, 11));
+
+        ring.record_pending(1, 0xA, first);
+        ring.record_pending(2, 0xA, second);
+        ring.submitted(1);
+        ring.submitted(2);
+
+        let kept = ring.presented(0xA).unwrap();
+        assert_eq!(kept.texture, 10);
+
+        // Slot 1 (texture 11) was dropped by retain() and is reusable immediately,
+        // while slot 0 (texture 10) stays locked by `kept`.
+        let next = ring
+            .acquire([1920, 1080], 28, 0, HUD_RING, alloc_with(10))
+            .unwrap();
+        assert_eq!(next.texture, 11);
+    }
+
+    #[test]
+    fn cancelling_abandoned_pending_copies_frees_ring_slots() {
+        let mut ring = make_ring();
+        let busy = std::sync::atomic::AtomicU64::new(0);
+        for id in 1..=HUD_RING as u64 {
+            let copy = ring
+                .acquire_or_busy([1920, 1080], 28, id, HUD_RING, &busy, alloc_with(10))
+                .unwrap();
+            ring.record_pending(id, 0xA, copy);
+        }
+        assert!(
+            ring.acquire_or_busy([1920, 1080], 28, 99, HUD_RING, &busy, alloc_with(10))
+                .is_none()
+        );
+        assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Cancelling an abandoned recording immediately frees its slot without
+        // waiting for a future acquisition to prune old pending entries.
+        ring.cancel(2);
+        let recovered = ring
+            .acquire_or_busy([1920, 1080], 28, 100, HUD_RING, &busy, alloc_with(10))
+            .unwrap();
+        assert_eq!(recovered.texture, 12);
+    }
 }

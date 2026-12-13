@@ -129,6 +129,47 @@ impl File {
         }
     }
 
+    /// Adds every option of the table the file does not have, each with its comment lines and at its default,
+    /// at the end of its section: a file made by an older program shows the options a newer one has (the launcher's
+    /// Advanced page lists the file's options). Returns how many.
+    pub(super) fn add_missing(&mut self) -> usize {
+        let have: std::collections::HashSet<String> =
+            self.entries().map(|e| e.key.to_owned()).collect();
+        let mut added = 0;
+        for s in SETTINGS.iter().filter(|s| !have.contains(s.key)) {
+            let mut block = vec![String::new(), format!("; {}. {}", s.label, s.about)];
+            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+            if let Some(var) = s.env {
+                tail.push_str(&format!(" {var} wins over it."));
+            }
+            block.push(format!("; {tail}"));
+            block.push(format!("{} = default", s.key));
+            let header = format!("[{}]", section(s.page));
+            match self.lines.iter().position(|l| l.trim() == header) {
+                Some(start) => {
+                    let end = self.lines[start + 1..]
+                        .iter()
+                        .position(|l| l.trim().starts_with('['))
+                        .map_or(self.lines.len(), |n| start + 1 + n);
+                    let after = (start + 1..end)
+                        .rev()
+                        .find(|&i| entry(&self.lines[i]).is_some())
+                        .unwrap_or(start);
+                    for (k, line) in block.into_iter().enumerate() {
+                        self.lines.insert(after + 1 + k, line);
+                    }
+                }
+                None => {
+                    self.lines.push(String::new());
+                    self.lines.push(header);
+                    self.lines.extend(block);
+                }
+            }
+            added += 1;
+        }
+        added
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');
@@ -269,6 +310,23 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_of_an_older_program_gets_the_new_options_once() {
+        let mut file = File::parse("[advanced]\nreflex = on\n");
+        let added = file.add_missing();
+        assert!(added > 0);
+        let text = file.text();
+        assert!(text.contains("crowd_density = default"), "{text}");
+        assert!(text.contains("; Crowd density."));
+        // Nothing is added twice, and what the file had stays.
+        assert_eq!(file.add_missing(), 0);
+        assert!(file.text().contains("reflex = on"));
+        assert_eq!(file.text().matches("crowd_density =").count(), 1);
+        // The default file is complete: nothing to add.
+        let mut full = File::parse(&default_text());
+        assert_eq!(full.add_missing(), 0);
+    }
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {

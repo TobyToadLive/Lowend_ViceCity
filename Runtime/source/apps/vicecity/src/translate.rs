@@ -82,7 +82,7 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
-    /// Reason → programs stopped by it, and the first one.
+    /// Reason ΓåÆ programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
@@ -183,6 +183,14 @@ pub fn run(
     {
         vicecity_shader::emit::set_host_max_wave(n);
     }
+    let nvidia = std::env::var("VICECITY_HOST_NVIDIA").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    vicecity_shader::emit::set_host_nvidia(nvidia);
+    vicecity_shader::emit::set_host_uses_native_f16(
+        vicecity_shader::emit::host_native_f16_override() == Some(true),
+    );
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

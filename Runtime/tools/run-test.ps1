@@ -20,7 +20,7 @@ $out=Join-Path $runtime "Tests\AI\Recordings_Photos\$Name"; New-Item -ItemType D
 # (sent only while the game window is in front). -NoInput: nothing is pressed at all.
 $useScript = (-not $NoInput) -and (-not $Keys)
 if ($NoInput -or $useScript) { $script:VcNoInput = $true }
-if ($useScript) { $env:VICECITY_INPUT_SCRIPT = New-VcRouteScript (Join-Path $out 'route.vsc') -Menu:$Menu; "input script: $env:VICECITY_INPUT_SCRIPT" } else { Remove-Item Env:VICECITY_INPUT_SCRIPT -ErrorAction SilentlyContinue }   # -NoInput: the game is started, watched through its log and photographed with PrintWindow; NO key, click or focus change is sent
+if ($useScript) { $env:VICECITY_INPUT_SCRIPT = New-VcRouteScript (Join-Path $out 'route.vsc') -Menu:$Menu -BootOnly:($Shots.Count -gt 0); "input script: $env:VICECITY_INPUT_SCRIPT" } else { Remove-Item Env:VICECITY_INPUT_SCRIPT -ErrorAction SilentlyContinue }   # -NoInput: the game is started, watched through its log and photographed with PrintWindow; NO key, click or focus change is sent
 . "$r\launcher\vc-config.ps1"; . "$r\launcher\vc-profiles.ps1"; . "$r\launcher\vc-record.ps1"   # the SAME recording settings the user has (Recording page of the launcher)
 $script:Skipped=0
 Get-Process vicecity,vicecity-diag,vicecity-x -EA SilentlyContinue | Stop-Process -Force

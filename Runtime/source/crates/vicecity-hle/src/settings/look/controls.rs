@@ -356,6 +356,18 @@ pub(super) fn sens_to(s: &mut State, x: f32, sliders: &[(usize, f32, f32)]) -> b
     true
 }
 
+/// The next (or previous) profile in the ring Classic, Modern, Custom, as the bar's pills do.
+fn step_profile(s: &mut State, forward: bool) {
+    let all = mouse::Profile::ALL;
+    let at = all.iter().position(|p| *p == mouse::profile()).unwrap_or(0);
+    let to = if forward {
+        (at + 1) % all.len()
+    } else {
+        (at + all.len() - 1) % all.len()
+    };
+    click(s, ROW_PROFILE, to);
+}
+
 /// A pad button, a key or Enter on the tab.
 pub(super) fn act(s: &mut State, act: u32, tab: usize, tabs: usize) {
     let pad = s.menu.look.sub == 1;
@@ -365,6 +377,9 @@ pub(super) fn act(s: &mut State, act: u32, tab: usize, tabs: usize) {
         s.menu.look.bind = (cur + count - 1) % count;
     } else if act & DOWN != 0 {
         s.menu.look.bind = (cur + 1) % count;
+    } else if act & (LEFT | RIGHT) != 0 && pad {
+        // The gamepad view has one slot, so Left and Right walk the profiles (Classic, Modern, Custom): a pad can reach the Custom bar without a mouse.
+        step_profile(s, act & RIGHT != 0);
     } else if act & LEFT != 0 {
         s.menu.look.slot = 0;
     } else if act & RIGHT != 0 {

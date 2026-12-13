@@ -191,7 +191,6 @@ static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] =
 pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
 pub(crate) const SEND_MIP_HANDLES: usize = 2;
-/// The uploads into title texture objects' host copies (`object_send`).
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;

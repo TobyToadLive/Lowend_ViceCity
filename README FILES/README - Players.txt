@@ -49,8 +49,18 @@ FIRST START
  1. Put your own copy of the game into the "Game" folder (or keep it anywhere and choose the folder in the wizard).
  2. Double-click ViceCity.exe. The first time it walks you through a short setup wizard: this PC, the game folder, graphics,
     your saves (optional), recording, and a last check.
- 3. Build the graphics cache once, with no game running (10-30 minutes per graphics card): the wizard offers it
-    ("Build graphics cache..."). The first start of the game without it is very slow.
+ 3. Build the graphics cache once, with no game running (10-60 minutes per graphics card): the wizard offers it
+    ("Build graphics cache..."). The first start of the game without it is very slow. The cache belongs to the exact program build and
+    its launch settings: after an update, or after you change a launch option, the next start checks it again (a few minutes when the
+    graphics driver's stored code still matches, up to an hour when it does not). That is the same for every program of this kind.
+
+TWO RUNTIMES (since 13 Dec 2026)
+---------------------------------
+ The program has two runtimes. The UNIFIED one (bin\vicecity.exe) is the graphics core of AMER v5.2.4 with ViceCity's own launcher, menu and
+ fixes (crowd and traffic sliders, weather fixes from larp-fox). It runs every card with hardware ray tracing (RTX, Arc, Radeon RX 6000 and newer).
+ A card WITHOUT hardware ray tracing (GTX 16 and 10 series, RX 5000 and older) runs the runtime from before the merge (bin\legacy\), because the
+ unified one removes a GTX 1650's GPU device in most runs. The launcher chooses by itself (Settings > Tools and launch options > Launch
+ options > Runtime: auto, unified or legacy). Each runtime keeps its own caches, so a card changes runtime only if you say so.
 
 PLAYING
 -------

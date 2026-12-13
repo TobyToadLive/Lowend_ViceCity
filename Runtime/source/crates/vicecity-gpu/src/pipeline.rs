@@ -54,6 +54,34 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// PSO-level dead output pruning key for specialized shader caching.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum PruneKey {
+    /// Pixel shader specialized to a PSO's live render-target channel mask.
+    Ps { live_rt_mask: u32, lists: bool },
+    /// Mesh/vertex shader specialized to the paired PS `ISG1` arbitrary rows
+    /// (or empty for depth-only pipelines).
+    Geo {
+        live_rows: Vec<(u32, u8)>,
+        lists: bool,
+    },
+}
+
+impl PruneKey {
+    pub(crate) fn with_lists(&self, lists: bool) -> Self {
+        match self {
+            PruneKey::Ps { live_rt_mask, .. } => PruneKey::Ps {
+                live_rt_mask: *live_rt_mask,
+                lists,
+            },
+            PruneKey::Geo { live_rows, .. } => PruneKey::Geo {
+                live_rows: live_rows.clone(),
+                lists,
+            },
+        }
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -62,8 +90,18 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
+    /// Pure translation without `shader_replace`, built only if D3D12 refuses a
+    /// pipeline that used a shader replacement (`490597c` safeguard).
+    unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Builds or consumes data in the title's culling chain (crate::cullfirst).
+    pub(crate) cull: bool,
+    /// Its translation that reads every table constant view through the lists
+    /// ([`Shader::lists_translated`]).
+    lists: OnceLock<Option<Translated>>,
+    /// PSO-specialized dead-output-pruned variants shared across pipelines.
+    pruned: Mutex<HashMap<PruneKey, Option<Arc<Translated>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,15 +150,34 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
+                pruned: Mutex::new(HashMap::new()),
             })
         })
         .clone()
 }
 
+/// Which cached variant a [`Translated`] came from so [`shed_dxil`] and
+/// [`Shader::dxil_bytes`] reload the matching DXIL bytes on demand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DxilVariant {
+    Base,
+    Lists,
+    Quad,
+    Pruned(PruneKey),
+    Synthetic,
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: vicecity_shader::emit::HostShader,
+    /// Heap copy of `host.dxil`, moved out at creation so [`shed_dxil`] can
+    /// drop it once pipelines are warm without changing the rest of [`Translated`].
+    dxil: Mutex<Option<Arc<[u8]>>>,
+    pub(crate) variant: DxilVariant,
     pub(crate) used: Vec<vicecity_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -138,13 +195,57 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+impl Translated {
+    /// Moves `self.host.dxil` into the sheddable `Mutex<Option<Arc<[u8]>>>` slot.
+    pub(crate) fn store_dxil(&mut self) {
+        let bytes = std::mem::take(&mut self.host.dxil);
+        if !bytes.is_empty() {
+            *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Arc::from(bytes.into_boxed_slice()));
+        }
+    }
+
+    pub(crate) fn held_dxil(&self) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(bytes);
+        }
+        (!self.host.dxil.is_empty()).then(|| Arc::from(self.host.dxil.as_slice()))
+    }
+
+    pub(crate) fn dxil_len(&self) -> usize {
+        self.dxil
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(self.host.dxil.len(), |b| b.len())
+    }
+
+    fn take_dxil(&self) -> usize {
+        self.dxil
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map_or(0, |b| b.len())
+    }
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(&self.translated, || {
             let zone = vicecity_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-            let mut done = translate(&self.container, false);
+            // A program with a replacement: start with `lists = false` when a
+            // replacement exists so Direct Root CBV-aware replacements (binding
+            // `cb128..cb135, space1`) can consume `LDC` Root CBVs natively, while
+            // legacy replacements that do not bind `cb128+` automatically
+            // reconcile back to the exact `lists = true` interface (0% impact on
+            // non-replaced shaders or existing replacements).
+            let has_replacement = crate::shader_replace::has(&self.hash, self.stage);
+            let mut done = translate(&self.container, false, false);
+            if has_replacement && done.is_err() {
+                done = translate(&self.container, false, true);
+            }
             drop(zone);
             // A program that does not translate, with a replacement whose interface is made
             // from the console layout (`shader_replace::without_translation`).
@@ -176,6 +277,48 @@ impl Shader {
             // translation's (`shader_replace`); after the save, which keeps the translator's
             // output.
             match &mut done {
+                Ok(t) if has_replacement && !without => {
+                    let lists_base = translate(&self.container, false, true).ok().map(|l| l.host);
+                    let direct_orig_srvs = t.host.root_srvs.clone();
+                    let direct_orig_user_data = t.host.user_data.clone();
+                    let direct_orig_slot_views = t.host.slot_views.clone();
+                    if let Some(lb) = &lists_base {
+                        for &slot in &[
+                            vicecity_shader::emit::SLOT_TABLES,
+                            vicecity_shader::emit::SLOT_SHIFTS,
+                        ] {
+                            if lb.root_srvs.contains(&slot) && !t.host.root_srvs.contains(&slot) {
+                                t.host.root_srvs.push(slot);
+                            }
+                        }
+                        restore_sparse_user_data(&mut t.host, lb);
+                        for &sv in &lb.slot_views {
+                            if !t.host.slot_views.contains(&sv) {
+                                t.host.slot_views.push(sv);
+                            }
+                        }
+                    }
+                    let direct_orig_user_len = t.host.user_data.len();
+                    let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                    t.replaced = applied.is_some();
+                    if applied.is_some() {
+                        let (bound_direct, binds_tables, binds_shifts) =
+                            psv0_direct_bindings(&t.host.dxil);
+                        reconcile_replaced_host(
+                            &mut t.host,
+                            &direct_orig_srvs,
+                            direct_orig_user_len,
+                            lists_base,
+                            &bound_direct,
+                            binds_tables,
+                            binds_shifts,
+                        );
+                    } else {
+                        t.host.user_data = direct_orig_user_data;
+                        t.host.root_srvs = direct_orig_srvs;
+                        t.host.slot_views = direct_orig_slot_views;
+                    }
+                }
                 Ok(t) => {
                     let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                     t.replaced = applied.is_some();
@@ -187,8 +330,9 @@ impl Shader {
                 }
                 Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
             }
-            if let Ok(t) = &done {
+            if let Ok(t) = &mut done {
                 crate::halves::translated(&self.hash, self.stage, &t.host);
+                t.store_dxil();
                 #[cfg(feature = "diagnostics")]
                 if let [made, left] = t.host.lds_meetings
                     && made + left > 0
@@ -206,10 +350,7 @@ impl Shader {
                     );
                 }
                 KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                KEPT[3].fetch_add(
-                    t.host.dxil.len() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                KEPT[3].fetch_add(t.dxil_len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             match &done {
                 Ok(t) => tracing::trace!(
@@ -219,6 +360,16 @@ impl Shader {
                     samplers = t.host.samplers.len(),
                     "shader: translated"
                 ),
+                // One of the title's known ones (#81): counted, and said in one line for all.
+                Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                    tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                    );
+                    known::met();
+                }
                 Err(e) => tracing::warn!(
                     stage = self.stage,
                     hash = %self.hash,
@@ -261,6 +412,41 @@ impl Shader {
         })
     }
 
+    /// Pure translation of the console container without `shader_replace`,
+    /// used only as a fallback if D3D12 refuses a pipeline built with a
+    /// replaced shader (e.g. an incompatible shader-replace pack).
+    pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        timed(&self.unreplaced, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            let zone = vicecity_tracy::zone!(
+                "shader translation (unreplaced fallback)",
+                "{} {}",
+                self.stage,
+                self.hash
+            );
+            let done = translate(&self.container, false, false)
+                .or_else(|_| translate(&self.container, false, true));
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unreplaced fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -282,10 +468,10 @@ impl Shader {
             }
             let zone =
                 vicecity_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-            let done = translate(&self.container, true);
+            let done = translate(&self.container, true, false);
             drop(zone);
             match done {
-                Ok(t) => {
+                Ok(mut t) => {
                     let first = depth_first(&self.container);
                     let stores = t.stores || t.stores_images;
                     tracing::trace!(
@@ -296,6 +482,7 @@ impl Shader {
                     );
                     #[cfg(feature = "diagnostics")]
                     crate::draw::quad_variant_translated(first, stores);
+                    t.store_dxil();
                     Some(t)
                 }
                 Err(e) => {
@@ -308,6 +495,68 @@ impl Shader {
                 }
             }
         })
+    }
+
+    /// The translation that reads every table constant view through the lists
+    /// (`vicecity_shader::emit::translate_with_lists`), made on first use: for a
+    /// pipeline whose stages' root SRVs of those views pass the root signature's
+    /// 64 dwords (`host::bindings`).
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        timed(&self.lists, || {
+            translate(&self.container, false, true)
+                .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
+                .ok()
+                .map(|mut t| {
+                    t.store_dxil();
+                    t
+                })
+        })
+    }
+
+    /// DXIL bytes for `t` of this shader: returns the held copy while still
+    /// resident, or reloads from `shader_cache` on demand without re-pinning.
+    pub(crate) fn dxil_bytes(&self, t: &Translated) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = t.held_dxil() {
+            return Some(bytes);
+        }
+        reload_dxil(&self.container, &t.variant)
+            .inspect_err(|e| {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader: failed to reload DXIL after shedding"
+                )
+            })
+            .ok()
+            .map(|bytes| Arc::from(bytes.into_boxed_slice()))
+    }
+
+    /// PSO-specialized translation with dead `SV_Target` (PS) or dead `OSG1` (MS/VS)
+    /// outputs pruned, deduplicated in memory and persisted in `shader_cache`.
+    pub(crate) fn pruned_translated(&self, key: &PruneKey) -> Option<Arc<Translated>> {
+        if self.container.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self
+            .pruned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return hit.clone();
+        }
+        let began = std::time::Instant::now();
+        let made = translate_pruned(&self.container, key)
+            .inspect_err(|e| tracing::debug!(hash = %self.hash, ?key, error = %e, "shader: pruned variant fell back to base"))
+            .ok()
+            .map(Arc::new);
+        let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        TRANSLATION_NS[0].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        let mut map = self.pruned.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.clone())
+            .or_insert_with(|| made.clone())
+            .clone()
     }
 }
 
@@ -363,30 +612,40 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`vicecity_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match vicecity_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_t = first.translated()?;
+    let first_dxil = first.dxil_bytes(first_t)?;
+    let host = match vicecity_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let mut t = Translated {
         host,
+        dxil: Mutex::new(None),
+        variant: DxilVariant::Synthetic,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
+    };
+    t.store_dxil();
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(t));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
         translated,
+        unreplaced: OnceLock::new(),
+        cull: false,
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
+        pruned: Mutex::new(HashMap::new()),
     }))
 }
 
@@ -405,12 +664,14 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
         )
     })?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, DxilVariant::Synthetic))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`vicecity_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// (`vicecity_shader::emit::translate_quad_masked`), or with `lists` the one that
+/// reads every table constant view through the lists
+/// (`vicecity_shader::emit::translate_with_lists`).
+fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Translated, String> {
     use vicecity_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -419,18 +680,52 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => vicecity_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, variant) = if quad_masked {
+        (
+            crate::shader_cache::host_shader_quad_masked(container)?,
+            DxilVariant::Quad,
+        )
+    } else if lists {
+        (
+            crate::shader_cache::host_shader_with_lists(container)?,
+            DxilVariant::Lists,
+        )
     } else {
-        crate::shader_cache::host_shader(container)?
+        (
+            crate::shader_cache::host_shader(container)?,
+            DxilVariant::Base,
+        )
     };
-    Ok(native_half(host, programs))
+    Ok(native_half(host, programs, variant))
+}
+
+fn translate_pruned(container: &[u8], key: &PruneKey) -> Result<Translated, String> {
+    use vicecity_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => vicecity_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = match key {
+        PruneKey::Ps {
+            live_rt_mask,
+            lists,
+        } => crate::shader_cache::host_shader_ps_pruned(container, *live_rt_mask, *lists)?,
+        PruneKey::Geo { live_rows, lists } => {
+            crate::shader_cache::host_shader_geo_pruned(container, live_rows, *lists)?
+        }
+    };
+    let mut out = native_half(host, programs, DxilVariant::Pruned(key.clone()));
+    out.store_dxil();
+    Ok(out)
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(
     host: vicecity_shader::emit::HostShader,
     programs: Vec<vicecity_shader::NativeProgram>,
+    variant: DxilVariant,
 ) -> Translated {
     use vicecity_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
@@ -452,12 +747,155 @@ fn native_half(
         .unwrap_or_default();
     Translated {
         host,
+        dxil: Mutex::new(None),
+        variant,
         used,
         stores,
         stores_by_address,
         stores_images,
         threads,
         replaced: false,
+    }
+}
+
+fn reload_dxil(container: &[u8], variant: &DxilVariant) -> Result<Vec<u8>, String> {
+    if container.is_empty() {
+        return Err("empty container".to_owned());
+    }
+    let host = match variant {
+        DxilVariant::Base => crate::shader_cache::host_shader(container)?,
+        DxilVariant::Lists => crate::shader_cache::host_shader_with_lists(container)?,
+        DxilVariant::Quad => crate::shader_cache::host_shader_quad_masked(container)?,
+        DxilVariant::Pruned(PruneKey::Ps {
+            live_rt_mask,
+            lists,
+        }) => crate::shader_cache::host_shader_ps_pruned(container, *live_rt_mask, *lists)?,
+        DxilVariant::Pruned(PruneKey::Geo { live_rows, lists }) => {
+            crate::shader_cache::host_shader_geo_pruned(container, live_rows, *lists)?
+        }
+        DxilVariant::Synthetic => return Err("synthetic stage".to_owned()),
+    };
+    Ok(host.dxil)
+}
+
+fn parse_shed_dxil(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+pub(crate) fn shed_dxil_enabled() -> bool {
+    parse_shed_dxil(std::env::var("VICECITY_SHED_DXIL").ok().as_deref())
+}
+
+fn shed_slot_with<F>(container: &[u8], t: &Translated, reload: &F) -> usize
+where
+    F: Fn(&[u8], &DxilVariant) -> Result<Vec<u8>, String>,
+{
+    if t.replaced || container.is_empty() || matches!(t.variant, DxilVariant::Synthetic) {
+        return 0;
+    }
+    let Some(held) = t.held_dxil() else {
+        return 0;
+    };
+    let Ok(reloaded) = reload(container, &t.variant) else {
+        return 0;
+    };
+    if reloaded != &*held {
+        return 0;
+    }
+    t.take_dxil()
+}
+
+static SHEDDING_DXIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Drops heap-resident translated DXIL bytecodes once warm pipeline creation
+/// settles (`VICECITY_SHED_DXIL=1` default), only when `shader_cache` is active and
+/// reloads match bit-for-bit. Replacements and synthetic stages remain pinned.
+pub(crate) fn shed_dxil() {
+    if !shed_dxil_enabled() {
+        return;
+    }
+    let (hits, misses) = crate::shader_cache::counts();
+    if hits + misses == 0 {
+        return;
+    }
+    if SHEDDING_DXIL
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHEDDING_DXIL.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+
+    let list: Vec<Arc<Shader>> = {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shaders.as_ref() else { return };
+        map.values().cloned().collect()
+    };
+
+    let mut shed_count = 0usize;
+    let mut shed_bytes = 0usize;
+    let mut kept_subtract = 0u64;
+    for shader in &list {
+        for (is_primary, cell) in [
+            (true, &shader.translated),
+            (false, &shader.unreplaced),
+            (false, &shader.quad),
+            (false, &shader.lists),
+        ] {
+            if let Some(Some(t)) = cell.get() {
+                let bytes = shed_slot_with(&shader.container, t, &reload_dxil);
+                if bytes > 0 {
+                    shed_count += 1;
+                    shed_bytes += bytes;
+                    if is_primary {
+                        kept_subtract += bytes as u64;
+                    }
+                }
+            }
+        }
+        let pruned_list: Vec<Arc<Translated>> = shader
+            .pruned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        for t in pruned_list {
+            let bytes = shed_slot_with(&shader.container, &t, &reload_dxil);
+            if bytes > 0 {
+                shed_count += 1;
+                shed_bytes += bytes;
+            }
+        }
+    }
+    if kept_subtract > 0 {
+        let _ = KEPT[3].fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(kept_subtract)),
+        );
+    }
+    if shed_count > 0 {
+        tracing::info!(
+            shaders = shed_count,
+            mb = format_args!("{:.1}", shed_bytes as f64 / (1024.0 * 1024.0)),
+            "shaders: shed translated DXIL kept on disk"
+        );
     }
 }
 
@@ -670,7 +1108,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("VICECITY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders
@@ -787,10 +1225,9 @@ fn hand_out(
         host,
         quad,
         builder,
-        shaders: shaders.clone(),
+        shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
-
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
@@ -985,8 +1422,10 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
@@ -1024,10 +1463,33 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// Set once, before title code starts, only for builds with a verified loading
+/// barrier (`render_phases_hooked`). Unknown builds retain the menu input hold.
+static PHASE_WAIT_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+/// (`make::holding_input`). When the verified render-phase loading barrier is
+/// installed, menu navigation is allowed immediately while startup workers
+/// keep running in burst mode until the queue drains.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(
+        make::holding_input(),
+        PHASE_WAIT_INSTALLED.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+#[test]
+fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+    assert!(gate_menu_input(true, false));
+    assert!(!gate_menu_input(true, true));
+    for installed in [false, true] {
+        assert!(!gate_menu_input(false, installed));
+    }
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1039,6 +1501,8 @@ pub fn wait_until_all_made() {
 /// The detour that calls [`wait_until_all_made`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
+    PHASE_WAIT_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
     make::render_phases_hooked();
 }
 
@@ -1127,9 +1591,172 @@ pub(crate) fn live_quads_report() {
     );
 }
 
+/// Inspects a DXIL container's `PSV0` resource table for promoted Direct Root
+/// CBV slots (`b128..b135, space1`) and table-list SRV slots (`t252`/`t253, space1`).
+/// Returns `(bound_direct_cbvs, binds_tables, binds_shifts)`.
+fn psv0_direct_bindings(dxil: &[u8]) -> (Vec<u8>, bool, bool) {
+    use vicecity_shader::emit::{
+        ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, is_direct_constant_slot,
+    };
+    use vicecity_shader::{Container, FourCC};
+
+    let Ok(c) = Container::parse(dxil) else {
+        return (Vec::new(), false, false);
+    };
+    let Some(psv) = c.part(FourCC::PSV0).map(|p| p.data) else {
+        return (Vec::new(), false, false);
+    };
+    let word = |at: usize| -> Option<u32> {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+    };
+    let Some(info) = word(0).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    let Some(count) = word(4 + info).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    if count == 0 {
+        return (Vec::new(), false, false);
+    }
+    let Some(stride) = word(8 + info).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    if stride < 16 {
+        return (Vec::new(), false, false);
+    }
+    let mut direct_cbvs = Vec::new();
+    let mut binds_tables = false;
+    let mut binds_shifts = false;
+    for i in 0..count {
+        let at = 12 + info + i * stride;
+        let (Some(kind), Some(space), Some(lower), Some(upper)) =
+            (word(at), word(at + 4), word(at + 8), word(at + 12))
+        else {
+            break;
+        };
+        if space != ROOT_CBV_SPACE || upper < lower || upper - lower >= 256 {
+            continue;
+        }
+        if kind == 2 {
+            for reg in lower..=upper {
+                if let Ok(slot) = u8::try_from(reg)
+                    && is_direct_constant_slot(slot)
+                    && !direct_cbvs.contains(&slot)
+                {
+                    direct_cbvs.push(slot);
+                }
+            }
+        } else if kind == 4 {
+            if (lower..=upper).contains(&u32::from(SLOT_TABLES)) {
+                binds_tables = true;
+            }
+            if (lower..=upper).contains(&u32::from(SLOT_SHIFTS)) {
+                binds_shifts = true;
+            }
+        }
+    }
+    (direct_cbvs, binds_tables, binds_shifts)
+}
+
+/// Restores uncompacted sparse console `b0` (`user_data`) dword indices from `lists_base`
+/// onto `host` before `shader_replace::apply`, while preserving any extra `lists = false`
+/// host words (`USER_DIRECT_SHIFTS`, `USER_VIEW_BIAS`, etc.) at the end of `lists_base`.
+/// Hand-written replacement HLSLs hardcode original sparse console indices (`ud[1]`, `ud[2]`).
+fn restore_sparse_user_data(
+    host: &mut vicecity_shader::emit::HostShader,
+    lists_base: &vicecity_shader::emit::HostShader,
+) {
+    let mut sparse = lists_base.user_data.clone();
+    for u in &host.user_data {
+        if !sparse
+            .iter()
+            .any(|e| e.root == u.root && e.slot == u.slot && e.dword == u.dword)
+        {
+            let index = sparse.iter().map(|e| e.index + 1).max().unwrap_or(0);
+            sparse.push(vicecity_shader::emit::UserData {
+                index,
+                slot: u.slot,
+                root: u.root,
+                dword: u.dword,
+            });
+        }
+    }
+    host.user_data = sparse;
+}
+
+/// Reconciles a replaced shader's `HostShader` interface after `shader_replace::apply`:
+/// - If the replacement binds NO `cb128..cb135, space1` slots (all legacy replacements),
+///   restores the exact `lists = true` interface (`lists_base`) while preserving the
+///   replacement DXIL and any `.views` additions (`USER_RTAS` re-indexed onto `lists_base`).
+/// - If the replacement DOES bind `cb128+` slots, retains ONLY the bound Direct Root CBVs
+///   and trims any `SLOT_TABLES`/`SLOT_SHIFTS` SRVs temporarily injected for probing that
+///   are not actually bound by the replacement DXIL.
+fn reconcile_replaced_host(
+    host: &mut vicecity_shader::emit::HostShader,
+    direct_orig_srvs: &[u8],
+    direct_orig_user_len: usize,
+    lists_base: Option<vicecity_shader::emit::HostShader>,
+    bound_direct: &[u8],
+    binds_tables: bool,
+    binds_shifts: bool,
+) {
+    use vicecity_shader::emit::{SLOT_SHIFTS, SLOT_TABLES, is_direct_constant_slot, sites};
+
+    if bound_direct.is_empty() {
+        if let Some(mut lb) = lists_base {
+            lb.dxil = std::mem::take(&mut host.dxil);
+            lb.half_views = std::mem::take(&mut host.half_views);
+            lb.half_accesses = host.half_accesses;
+            lb.slot_views = std::mem::take(&mut host.slot_views);
+            lb.lds_meetings = host.lds_meetings;
+            // Re-apply any `.views` additions (`USER_RTAS`, `SLOT_RTAS`, RT UAVs)
+            // appended by `shader_replace::apply` past `direct_orig_user_len`,
+            // indexed cleanly against `lb.user_data` (without `USER_DIRECT_SHIFTS`).
+            for u in host.user_data.iter().skip(direct_orig_user_len) {
+                if !lb.user_data.iter().any(|e| e.root == u.root) {
+                    let index = lb.user_data.iter().map(|e| e.index + 1).max().unwrap_or(0);
+                    lb.user_data.push(vicecity_shader::emit::UserData {
+                        index,
+                        slot: u.slot,
+                        root: u.root,
+                        dword: u.dword,
+                    });
+                }
+            }
+            for &s in &host.root_srvs {
+                if sites::is_rtas_slot(s) && !lb.root_srvs.contains(&s) {
+                    lb.root_srvs.push(s);
+                }
+            }
+            for &u in &host.root_uavs {
+                if !lb.root_uavs.contains(&u) {
+                    lb.root_uavs.push(u);
+                }
+            }
+            *host = lb;
+        }
+        return;
+    }
+
+    host.direct_constants
+        .retain(|d| bound_direct.contains(&d.root_slot));
+    host.root_cbvs
+        .retain(|&s| !is_direct_constant_slot(s) || bound_direct.contains(&s));
+    host.root_srvs.retain(|&s| {
+        if s == SLOT_TABLES && !direct_orig_srvs.contains(&s) && !binds_tables {
+            return false;
+        }
+        if s == SLOT_SHIFTS && !direct_orig_srvs.contains(&s) && !binds_shifts {
+            return false;
+        }
+        true
+    });
+}
+
 #[cfg(test)]
 mod stream_tests {
-    use super::{subobject_data_size, subobject_end};
+    use super::{reconcile_replaced_host, subobject_data_size, subobject_end};
 
     #[test]
     fn stream_subobject_bounds_allow_only_missing_final_padding() {
@@ -1159,5 +1786,393 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn reconcile_replaced_host_preserves_legacy_and_enables_direct_cbvs() {
+        use vicecity_shader::RootType;
+        use vicecity_shader::emit::{
+            DirectConstant, HostShader, SLOT_DIRECT_BASE, SLOT_SHIFTS, SLOT_TABLES,
+            USER_DIRECT_SHIFTS, UserData, sites,
+        };
+
+        let make_host = |direct: bool| HostShader {
+            stage: vicecity_shader::HwStage::Ps,
+            dxil: vec![1, 2, 3],
+            user_data: if direct {
+                vec![
+                    UserData {
+                        index: 8,
+                        slot: 0,
+                        root: RootType::Table,
+                        dword: 0,
+                    },
+                    UserData {
+                        index: 9,
+                        slot: 1,
+                        root: RootType::Table,
+                        dword: 0,
+                    },
+                    UserData {
+                        index: 11,
+                        slot: 0,
+                        root: RootType::Other(USER_DIRECT_SHIFTS),
+                        dword: 0,
+                    },
+                ]
+            } else {
+                vec![
+                    UserData {
+                        index: 8,
+                        slot: 0,
+                        root: RootType::Table,
+                        dword: 0,
+                    },
+                    UserData {
+                        index: 9,
+                        slot: 1,
+                        root: RootType::Table,
+                        dword: 0,
+                    },
+                ]
+            },
+            root_cbvs: if direct {
+                vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1, SLOT_DIRECT_BASE + 2]
+            } else {
+                Vec::new()
+            },
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            static_samplers: Vec::new(),
+            samplers: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            slot_views: vec![
+                (0, vicecity_shader::emit::EVERY_ENTRY),
+                (1, vicecity_shader::emit::EVERY_ENTRY),
+            ],
+            direct_constants: if direct {
+                vec![
+                    DirectConstant {
+                        table_param: 1,
+                        entry: 42,
+                        root_slot: SLOT_DIRECT_BASE,
+                        end: 1360,
+                    },
+                    DirectConstant {
+                        table_param: 1,
+                        entry: 40,
+                        root_slot: SLOT_DIRECT_BASE + 1,
+                        end: 64,
+                    },
+                    DirectConstant {
+                        table_param: 1,
+                        entry: 41,
+                        root_slot: SLOT_DIRECT_BASE + 2,
+                        end: 80,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            constant_reads: Vec::new(),
+            lds_meetings: [0; 2],
+        };
+
+        // Case A: Legacy replacement with `.views` added (binds no cb128+).
+        let mut legacy = make_host(true);
+        let orig_srvs = legacy.root_srvs.clone();
+        let orig_user_len = legacy.user_data.len();
+        legacy.dxil = vec![9, 9, 9];
+        legacy.user_data.push(UserData {
+            index: 12,
+            slot: 1,
+            root: RootType::Other(sites::USER_RTAS),
+            dword: 16,
+        });
+        legacy.root_srvs.push(sites::SLOT_RTAS);
+        reconcile_replaced_host(
+            &mut legacy,
+            &orig_srvs,
+            orig_user_len,
+            Some(make_host(false)),
+            &[],
+            true,
+            true,
+        );
+        assert_eq!(legacy.dxil, vec![9, 9, 9]);
+        assert!(legacy.direct_constants.is_empty());
+        assert!(legacy.root_cbvs.is_empty());
+        assert!(legacy.root_srvs.contains(&sites::SLOT_RTAS));
+        // `USER_RTAS` re-indexed to 10 (immediately after index 9 in `lists_base`, NOT 12).
+        let rtas_ud = legacy
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(sites::USER_RTAS))
+            .expect("USER_RTAS preserved");
+        assert_eq!(rtas_ud.index, 10);
+
+        // Case B: Direct Root CBV replacement binding cb128 & cb130 (drops unused cb129 + unrequested t253).
+        let mut direct_rep = make_host(true);
+        let orig_srvs_no_shifts = vec![SLOT_TABLES];
+        let orig_user_len = direct_rep.user_data.len();
+        reconcile_replaced_host(
+            &mut direct_rep,
+            &orig_srvs_no_shifts,
+            orig_user_len,
+            Some(make_host(false)),
+            &[SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 2],
+            true,
+            false,
+        );
+        assert_eq!(
+            direct_rep.root_cbvs,
+            vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 2]
+        );
+        assert_eq!(direct_rep.direct_constants.len(), 2);
+        assert_eq!(direct_rep.direct_constants[0].root_slot, SLOT_DIRECT_BASE);
+        assert_eq!(
+            direct_rep.direct_constants[1].root_slot,
+            SLOT_DIRECT_BASE + 2
+        );
+        assert_eq!(direct_rep.root_srvs, vec![SLOT_TABLES]);
+        assert!(
+            direct_rep
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(USER_DIRECT_SHIFTS))
+        );
+    }
+
+    #[test]
+    fn restore_sparse_user_data_uncompacts_v54_for_replacements() {
+        use super::restore_sparse_user_data;
+        use vicecity_shader::RootType;
+        use vicecity_shader::emit::{HostShader, USER_DIRECT_SHIFTS, USER_ZERO, UserData};
+
+        let empty = || HostShader {
+            stage: vicecity_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            static_samplers: Vec::new(),
+            samplers: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+            constant_reads: Vec::new(),
+            lds_meetings: [0; 2],
+        };
+        let mut lists_base = empty();
+        lists_base.user_data = vec![
+            UserData {
+                index: 8,
+                slot: 0,
+                root: RootType::Table,
+                dword: 0,
+            },
+            UserData {
+                index: 9,
+                slot: 1,
+                root: RootType::Table,
+                dword: 0,
+            },
+            UserData {
+                index: 10,
+                slot: 0,
+                root: RootType::Other(USER_ZERO),
+                dword: 0,
+            },
+        ];
+        // Simulated V5-4 compacted `lists = false` user_data (0..3 instead of 8..11).
+        let mut compacted = empty();
+        compacted.user_data = vec![
+            UserData {
+                index: 0,
+                slot: 0,
+                root: RootType::Table,
+                dword: 0,
+            },
+            UserData {
+                index: 1,
+                slot: 1,
+                root: RootType::Table,
+                dword: 0,
+            },
+            UserData {
+                index: 2,
+                slot: 0,
+                root: RootType::Other(USER_DIRECT_SHIFTS),
+                dword: 0,
+            },
+            UserData {
+                index: 3,
+                slot: 0,
+                root: RootType::Other(USER_ZERO),
+                dword: 0,
+            },
+        ];
+        restore_sparse_user_data(&mut compacted, &lists_base);
+        let mapped: Vec<(u32, RootType, u8, u32)> = compacted
+            .user_data
+            .iter()
+            .map(|u| (u.index, u.root, u.slot, u.dword))
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![
+                (8, RootType::Table, 0, 0),
+                (9, RootType::Table, 1, 0),
+                (10, RootType::Other(USER_ZERO), 0, 0),
+                (11, RootType::Other(USER_DIRECT_SHIFTS), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn shed_dxil_flag_parser_defaults_on_and_honors_opt_out() {
+        use super::parse_shed_dxil;
+        assert!(parse_shed_dxil(None));
+        assert!(parse_shed_dxil(Some("1")));
+        assert!(parse_shed_dxil(Some("true")));
+        assert!(!parse_shed_dxil(Some("0")));
+        assert!(!parse_shed_dxil(Some("false")));
+        assert!(!parse_shed_dxil(Some("OFF")));
+        assert!(!parse_shed_dxil(Some("no")));
+    }
+
+    #[test]
+    fn store_dxil_moves_host_dxil_and_clears_vec() {
+        use super::{DxilVariant, Translated};
+        use std::sync::Mutex;
+
+        let mut host = vicecity_shader::emit::host::stub_ps();
+        host.dxil = vec![1, 2, 3, 4];
+        let mut t = Translated {
+            host,
+            dxil: Mutex::new(None),
+            variant: DxilVariant::Base,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        };
+        t.store_dxil();
+        assert!(t.host.dxil.is_empty());
+        assert_eq!(t.dxil_len(), 4);
+        assert_eq!(t.held_dxil().as_deref(), Some(&[1, 2, 3, 4][..]));
+    }
+
+    #[test]
+    fn shed_and_reload_round_trip_without_repinning() {
+        use super::{DxilVariant, Shader, Translated, shed_slot_with};
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        let expected = vec![0x44, 0x58, 0x42, 0x43, 42, 99];
+        let mut host = vicecity_shader::emit::host::stub_ps();
+        host.dxil = expected.clone();
+        let mut t = Translated {
+            host,
+            dxil: Mutex::new(None),
+            variant: DxilVariant::Base,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        };
+        t.store_dxil();
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(t));
+        let shader = Shader {
+            stage: "pixel",
+            hash: "0123456789abcdef".to_owned(),
+            container: vec![0xAA, 0xBB],
+            translated: cell,
+            unreplaced: OnceLock::new(),
+            cull: false,
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            pruned: Mutex::new(HashMap::new()),
+        };
+
+        let t_ref = shader.translated().unwrap();
+        let freed = shed_slot_with(&shader.container, t_ref, &|_, _| Ok(expected.clone()));
+        assert_eq!(freed, expected.len());
+        assert!(t_ref.held_dxil().is_none());
+        assert_eq!(t_ref.dxil_len(), 0);
+        // Repeating shed returns 0 and leaves slot None.
+        assert_eq!(
+            shed_slot_with(&shader.container, t_ref, &|_, _| Ok(expected.clone())),
+            0
+        );
+    }
+
+    #[test]
+    fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
+        use super::{DxilVariant, Translated, shed_slot_with};
+        use std::sync::Mutex;
+
+        let make = |replaced: bool, variant: DxilVariant| {
+            let mut host = vicecity_shader::emit::host::stub_ps();
+            host.dxil = vec![7, 8, 9];
+            let mut t = Translated {
+                host,
+                dxil: Mutex::new(None),
+                variant,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced,
+            };
+            t.store_dxil();
+            t
+        };
+
+        let replaced_t = make(true, DxilVariant::Base);
+        assert_eq!(
+            shed_slot_with(&[1, 2], &replaced_t, &|_, _| Ok(vec![7, 8, 9])),
+            0
+        );
+        assert!(replaced_t.held_dxil().is_some());
+
+        let empty_container_t = make(false, DxilVariant::Base);
+        assert_eq!(
+            shed_slot_with(&[], &empty_container_t, &|_, _| Ok(vec![7, 8, 9])),
+            0
+        );
+        assert!(empty_container_t.held_dxil().is_some());
+
+        let synth_t = make(false, DxilVariant::Synthetic);
+        assert_eq!(
+            shed_slot_with(&[1, 2], &synth_t, &|_, _| Ok(vec![7, 8, 9])),
+            0
+        );
+        assert!(synth_t.held_dxil().is_some());
+
+        let uncached_t = make(false, DxilVariant::Base);
+        assert_eq!(
+            shed_slot_with(&[1, 2], &uncached_t, &|_, _| Err("missing".to_owned())),
+            0
+        );
+        assert!(uncached_t.held_dxil().is_some());
+
+        let mismatch_t = make(false, DxilVariant::Base);
+        assert_eq!(
+            shed_slot_with(&[1, 2], &mismatch_t, &|_, _| Ok(vec![7, 8, 0])),
+            0
+        );
+        assert!(mismatch_t.held_dxil().is_some());
     }
 }

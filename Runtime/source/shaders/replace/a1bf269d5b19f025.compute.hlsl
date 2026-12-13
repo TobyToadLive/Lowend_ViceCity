@@ -97,9 +97,11 @@ void list_store(uint slot, uint i, float4 x) { RWBuffer<float4> v = ResourceDesc
 
 // The console's LDS, 640 dwords, by byte address: past them a read gives 0 and a write or an add is dropped.
 groupshared uint lds[640];
+groupshared uint half_sum[4];
 uint lds_ld(uint a) { uint i = a >> 2u; return i < 640u ? lds[i] : 0u; }
 void lds_st(uint a, uint v) { uint i = a >> 2u; if (i < 640u) lds[i] = v; }
 
+[WaveSize(32)]
 [numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
@@ -145,11 +147,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();            // 0x128
 
-    // The scan (0x12c-0x268).
+    // The scan (0x12c-0x268): hardware WavePrefixSum across each pair of
+    // Wave32 waves (64 threads) replaces the O(64) serial LDS loop.
     uint bin = lds_ld(t4);                      // 0x12c
-    uint below = 0u;                            // 0x138-0x1a8
-    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
+    uint wp = WavePrefixSum(bin);
+    if ((index & 63u) == 31u) half_sum[index >> 6u] = wp + bin;
     GroupMemoryBarrierWithGroupSync();
+    uint below = wp + (((index & 32u) != 0u) ? half_sum[index >> 6u] : 0u);
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x1c0-0x1d4
     GroupMemoryBarrierWithGroupSync();            // 0x1e4
     if (t == 0u)                                // 0x1e8-0x240
@@ -196,11 +200,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();            // 0x398
 
-    // The scan again (0x39c-0x4a8).
+    // The scan again (0x39c-0x4a8): hardware WavePrefixSum replaces O(64) loop.
     bin = lds_ld(t4);                           // 0x39c
-    below = 0u;                                 // 0x3a4-0x414
-    for (uint j2 = t & ~63u; j2 != t; ++j2) below += lds_ld(j2 << 2u);
+    wp = WavePrefixSum(bin);
+    if ((index & 63u) == 31u) half_sum[index >> 6u] = wp + bin;
     GroupMemoryBarrierWithGroupSync();
+    below = wp + (((index & 32u) != 0u) ? half_sum[index >> 6u] : 0u);
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x41c-0x424
     GroupMemoryBarrierWithGroupSync();            // 0x434
     if (t == 0u)                                // 0x438-0x48c

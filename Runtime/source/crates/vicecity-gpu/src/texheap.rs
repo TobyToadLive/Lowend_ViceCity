@@ -21,9 +21,7 @@
 //! the heaps there are, which `crate::mips` holds free by dropping kept
 //! textures. A texture that finds no room there has a heap made all the
 //! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted. A texture that is no target and would
-//! need a heap past the target goes into a heap in the PC's memory instead
-//! (`d3d12ma/shim.cpp`), counted.
+//! has a heap of its own, counted.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -55,6 +53,7 @@ unsafe extern "C" {
         device: *mut c_void,
         adapter: *mut c_void,
         block: u64,
+        flags: u32,
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn vicecity_d3d12ma_texture(
@@ -70,24 +69,97 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn vicecity_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn vicecity_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn vicecity_d3d12ma_where(
+        heaps: *mut c_void,
+        texture: *mut c_void,
+        heap: *mut u64,
+        taken: *mut u64,
+        size: *mut u64,
+    );
+    fn vicecity_d3d12ma_sparse(
+        heaps: *mut c_void,
+        most: u64,
+        sparse: *mut u64,
+        cap: u64,
+        count: *mut u64,
+        free: *mut u64,
+    );
+    fn vicecity_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
+    #[cfg(test)]
+    fn vicecity_d3d12ma_info_key_equal(
+        a: *const D3D12_RESOURCE_DESC,
+        b: *const D3D12_RESOURCE_DESC,
+    ) -> i32;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
-/// The size of the pools' heaps on a 4 GB card (`crate::cardmem::small_card`).
-const SMALL_BLOCK: u64 = 16 << 20;
+const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
 
-/// This run's pool heap size, latched at the first use.
-pub(crate) fn block_size() -> u64 {
-    static SIZE: OnceLock<u64> = OnceLock::new();
-    *SIZE.get_or_init(|| {
-        if crate::cardmem::small_card() {
-            SMALL_BLOCK
-        } else {
-            BLOCK
-        }
-    })
+fn info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "VICECITY_TEXTURE_ALLOC_INFO_CACHE",
+        "placed textures' allocation info asked once",
+    )
+}
+
+fn narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "VICECITY_TEXHEAP_FAST_SEARCH",
+        "placed textures' heap search narrowed",
+    )
+}
+
+fn allocator_flags() -> u32 {
+    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+}
+
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps).
+pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Smaller block size for <= 6 GiB cards so stranded texture heap slack stays low (#4574).
+pub(crate) const TINY_CARD_BLOCK: u64 = 16 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
+/// Cards under this (6 GiB class) have heaps of [`TINY_CARD_BLOCK`].
+const TINY_CARD: u64 = 7 << 30;
+
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < TINY_CARD {
+        TINY_CARD_BLOCK
+    } else if dedicated != 0 && dedicated < SMALL_CARD {
+        SMALL_CARD_BLOCK
+    } else {
+        BLOCK
+    }
+}
+
+/// The heap size chosen at the allocator's making ([`block_for`]).
+static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The heap size of the pools now.
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -109,8 +181,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    let block = block_for(dedicated);
+                    CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    vicecity_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block_size(), &mut allocator).ok()?;
+                    vicecity_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -119,7 +194,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        block_size() >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -141,11 +216,11 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_size());
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -175,10 +250,7 @@ pub(crate) fn texture(
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        3 => {
-            crate::cardmem::add(crate::cardmem::IN_PC, 1);
-            crate::cardmem::add(crate::cardmem::IN_PC_BYTES, bytes);
-        }
+        // 3: a heap in the PC's memory (the card's use was at its target): not on the card, not counted there.
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
@@ -188,7 +260,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -217,4 +289,340 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         vicecity_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// The heap `texture` was placed in, as a number (never 0); `None` for a
+/// texture with a heap of its own, or one not placed here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run, the texture is the caller's
+    // live reference; the out pointers are ours.
+    unsafe {
+        vicecity_d3d12ma_where(
+            allocator.0,
+            texture.as_raw(),
+            &mut heap,
+            &mut taken,
+            &mut size,
+        )
+    };
+    (heap != 0).then_some(heap)
+}
+
+/// The heaps of the pools for textures that are no targets that hold at
+/// most `most_milli` thousandths of their size, those that hold least first
+/// (at most `cap`), and the free bytes of the other heaps of those pools.
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut heaps = vec![0u64; cap];
+    let (mut count, mut free) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
+    // numbers; the out pointers are ours.
+    unsafe {
+        vicecity_d3d12ma_sparse(
+            allocator.0,
+            most_milli,
+            heaps.as_mut_ptr(),
+            cap as u64,
+            &mut count,
+            &mut free,
+        )
+    };
+    heaps.truncate(count as usize);
+    Some((heaps, free))
+}
+
+/// A texture like `old` (its description, in the copy-destination state),
+/// placed in the free space of a heap that holds more than `old`'s heap: no
+/// heap is made for it. `None` where there is no such room, or `old` was not
+/// placed in a pool's heap. `old` is left as it is: the caller copies it into
+/// the new texture and lets it go, and its heap empties with the last.
+pub(crate) fn relocate(
+    host: &crate::host::Host,
+    old: &ID3D12Resource,
+) -> Option<(ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    // SAFETY: the allocator, the device and `old` are live; the out pointers
+    // are ours.
+    let made = unsafe {
+        vicecity_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COMMON.0,
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::made::at("texture moved to a fuller heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// Whether the pools' heaps hold enough free space for their textures to be
+/// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
+/// heaps of `block` bytes, `taken` of them in pieces. Uses Schmitt-trigger
+/// hysteresis (`>= 20%` and `>= 3` blocks to enter, `< 12.5%` or `< 2` blocks
+/// to exit) under target; once `over_target` is true, `>= 3` blocks of slack
+/// alone suffices to enter (and `>= 2` blocks keeps running), reclaiming
+/// stranded space without waiting for a fifth of all heaps to be free.
+#[cfg(test)]
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64) -> bool {
+    compaction_step(false, heaps, taken, block, false)
+}
+
+static COMPACT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stateful hysteresis wrapper of [`compaction_step`] for `crate::mips::compact`.
+pub(crate) fn compaction_hysteresis(heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let next = compaction_step(
+        COMPACT_ACTIVE.load(Relaxed),
+        heaps,
+        taken,
+        block,
+        over_target,
+    );
+    COMPACT_ACTIVE.store(next, Relaxed);
+    next
+}
+
+/// Clears active compaction hysteresis after a pass where every attempted move
+/// found no room, avoiding repeated futile compaction loops.
+pub(crate) fn compaction_cool_down() {
+    COMPACT_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn compaction_step(active: bool, heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
+    if block == 0 || heaps == 0 {
+        return false;
+    }
+    let free = heaps.saturating_sub(taken);
+    if active {
+        free >= block * COMPACT_STOP_BLOCKS && (over_target || free * 8 >= heaps)
+    } else {
+        free >= block * COMPACT_SLACK_BLOCKS && (over_target || free * 5 >= heaps)
+    }
+}
+
+/// [`compaction_step`]'s enter/exit free-space thresholds, in heaps.
+const COMPACT_SLACK_BLOCKS: u64 = 3;
+const COMPACT_STOP_BLOCKS: u64 = 2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn every_field_of_a_description_is_in_its_key() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
+            // SAFETY: two whole descriptions.
+            unsafe { vicecity_d3d12ma_info_key_equal(a, b) == 1 }
+        };
+        assert!(equal(&base, &base));
+        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
+            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            |d| d.Alignment = 4096,
+            |d| d.Width = 1024,
+            |d| d.Height = 512,
+            |d| d.DepthOrArraySize = 6,
+            |d| d.MipLevels = 9,
+            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            |d| d.SampleDesc.Count = 4,
+            |d| d.SampleDesc.Quality = 1,
+            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = base;
+            change(&mut other);
+            assert!(!equal(&base, &other), "field {i}");
+        }
+    }
+
+    #[test]
+    fn compaction_waits_for_stranded_space() {
+        const B: u64 = 32 << 20;
+        // Full heaps, or one heap's worth free: nothing to gain.
+        assert!(!compaction_wanted(20 * B, 20 * B, B));
+        assert!(!compaction_wanted(20 * B, 19 * B, B));
+        // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
+        assert!(compaction_wanted(37 * B, 16 * B, B));
+        // Three heaps free of forty: under a fifth when under target,
+        // enough once the card is past its target.
+        assert!(!compaction_wanted(40 * B, 37 * B, B));
+        assert!(compaction_step(false, 40 * B, 37 * B, B, true));
+        assert!(!compaction_step(false, 40 * B, 38 * B, B, true));
+        assert!(compaction_step(true, 40 * B, 38 * B, B, true));
+        assert!(!compaction_step(true, 40 * B, 39 * B, B, true));
+        // No heaps, or an allocator not made.
+        assert!(!compaction_wanted(0, 0, B));
+        assert!(!compaction_wanted(10 * B, 0, 0));
+    }
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), TINY_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(TINY_CARD_BLOCK & 0xFFFF, 0);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    //! The allocator's search of one heap (`BlockMetadata_TLSF::
+    //! CreateAllocationRequest`), on virtual blocks: no device.
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn vicecity_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
+        fn vicecity_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32)
+        -> u32;
+        fn vicecity_d3d12ma_test_heap_of(sizes: *const u64, count: u32, holes: u32) -> *mut c_void;
+        fn vicecity_d3d12ma_test_place(
+            heap: *mut c_void,
+            bytes: u64,
+            align: u64,
+            flags: u32,
+        ) -> u64;
+        fn vicecity_d3d12ma_test_heap_free(heap: *mut c_void);
+    }
+
+    /// `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
+    const MIN_MEMORY: u32 = 0x0001_0000;
+    const MIN_TIME: u32 = 0x0002_0000;
+
+    const PIECE: u64 = 64 << 10;
+
+    /// A heap of `pieces` 64 KiB pieces with every other one free.
+    struct Fragmented(*mut c_void);
+
+    impl Fragmented {
+        fn new(pieces: u32) -> Self {
+            // SAFETY: a plain function of the shim's; no device is used.
+            let heap = unsafe { vicecity_d3d12ma_test_heap(pieces, PIECE) };
+            assert!(!heap.is_null());
+            Self(heap)
+        }
+
+        /// How many of `rounds` requests for `bytes` the heap refuses.
+        fn refused(&self, bytes: u64, rounds: u32) -> u32 {
+            // SAFETY: the heap is live until drop.
+            unsafe { vicecity_d3d12ma_test_ask(self.0, bytes, PIECE, rounds) }
+        }
+
+        /// What one refusal of two pieces' bytes takes: the least of
+        /// several timed runs.
+        fn refusal(&self, rounds: u32) -> Duration {
+            let run = || {
+                let from = Instant::now();
+                assert_eq!(self.refused(2 * PIECE, rounds), rounds);
+                from.elapsed() / rounds
+            };
+            (0..7).map(|_| run()).min().unwrap()
+        }
+    }
+
+    impl Drop for Fragmented {
+        fn drop(&mut self) {
+            // SAFETY: made by `new`, freed once.
+            unsafe { vicecity_d3d12ma_test_heap_free(self.0) }
+        }
+    }
+
+    #[test]
+    fn a_fragmented_heap_places_what_fits_and_refuses_what_does_not() {
+        let heap = Fragmented::new(1024);
+        assert_eq!(heap.refused(PIECE / 4, 64), 0);
+        assert_eq!(heap.refused(PIECE, 64), 0);
+        assert_eq!(heap.refused(PIECE + 1, 64), 64);
+        assert_eq!(heap.refused(2 * PIECE, 64), 64);
+        assert_eq!(
+            heap.refused(PIECE, 64),
+            0,
+            "a refusal leaves the heap as it was"
+        );
+    }
+
+    /// The search still goes on to the lists of larger pieces when the
+    /// first one it finds does not fit: a 96 KiB hole at 64 KiB cannot
+    /// hold 64 KiB on 256 KiB, the 128 KiB hole at 256 KiB can, and it is
+    /// in a later list.
+    #[test]
+    fn a_piece_in_a_later_list_is_found_when_the_first_fails_alignment() {
+        const K: u64 = 1 << 10;
+        let sizes = [64 * K, 96 * K, 96 * K, 128 * K, 128 * K];
+        // SAFETY: plain functions of the shim's; no device is used.
+        let heap = Fragmented(unsafe { vicecity_d3d12ma_test_heap_of(sizes.as_ptr(), 5, 0b01010) });
+        assert!(!heap.0.is_null());
+        // SAFETY: the heap is live until drop.
+        let place = |bytes, align, flags| unsafe {
+            vicecity_d3d12ma_test_place(heap.0, bytes, align, flags)
+        };
+        assert_eq!(
+            place(96 * K, 1, MIN_MEMORY),
+            64 * K,
+            "the first hole is where the test means it to be"
+        );
+        assert_eq!(place(128 * K, 1, MIN_MEMORY), 256 * K, "and the second");
+        for (flags, name) in [
+            (0, "default"),
+            (MIN_TIME, "MIN_TIME"),
+            (MIN_MEMORY, "MIN_MEMORY"),
+        ] {
+            assert_eq!(place(64 * K, 256 * K, flags), 256 * K, "{name}");
+        }
+        assert_eq!(
+            place(64 * K, 512 * K, 0),
+            u64::MAX,
+            "no hole starts on 512 KiB"
+        );
+    }
+
+    /// The search gives the same answers as the released file's, so
+    /// only its cost can be told apart: it must not walk every free
+    /// piece of a heap to refuse. The assertion is on the ratio of two
+    /// times measured here, each the least of seven runs: about 1 now,
+    /// about 300 with the released file (113 us against 0.36 us).
+    #[test]
+    fn a_refusal_does_not_walk_the_free_pieces() {
+        let (few, many) = (Fragmented::new(16), Fragmented::new(64 << 10));
+        let (few, many) = (few.refusal(20_000), many.refusal(200));
+        println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
+        assert!(
+            many < few * 32,
+            "8 free pieces {few:?}, 32,768 free pieces {many:?}"
+        );
+    }
 }

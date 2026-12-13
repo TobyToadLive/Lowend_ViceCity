@@ -1,17 +1,20 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
-//! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
+//! The replacement shaders (`shaders/replace/`, its readme, `README FILES\README - Shader replacements.txt`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! that is missing or older than the source, any include (`*.hlsli`, `*.h`
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! beside a source of the same name is copied beside the output. A file that fails,
+//! is misnamed, or names no source, and a subdirectory under
+//! `shaders/replace`, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
-//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
+//! newest of the Windows Kits, else `dxc` on the path: the file `PATH` (with
+//! `PATHEXT` on Windows) gives for it, as for a bare name in `DXC`
+//! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
 //! default, stated); validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
@@ -19,11 +22,13 @@
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
 //! outputs byte-for-byte identical).
 //!
-//! The script runs again when anything under `shaders/` changes, and when
-//! the output folder does: a compiled file taken out of it (to see a fault
-//! go with a replacement) is put back by the next build. A build that
-//! wrote into that folder is therefore followed by one more run of the
-//! script, which writes nothing.
+//! The script runs again when anything under `shaders/` changes, when the
+//! resolved dxc.exe does (with `DXC`, and `PATH` and `PATHEXT` when the
+//! compiler is found by them; one that is no file cannot be watched, and the
+//! build warns), and when the output folder does: a compiled file
+//! taken out of it (to see a fault go with a replacement) is put back by the
+//! next build. A build that wrote into that folder is therefore followed by
+//! one more run of the script, which writes nothing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,63 +36,59 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `VICECITY_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=VICECITY_COMMIT");
+    println!("cargo:rerun-if-env-changed=VICECITY_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = std::env::var("VICECITY_COMMIT")
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+            let dirty = Command::new("git")
+                .args(["diff", "--quiet", "HEAD"])
+                .status()
+                .is_ok_and(|s| !s.success());
+            Some(if dirty {
+                format!("{commit}-dirty")
+            } else {
+                commit
+            })
+        });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .collect();
+    println!("cargo:rustc-env=VICECITY_COMMIT_BUILT={commit}");
+}
+
+#[path = "build_support/dxc_path.rs"]
+mod dxc_path;
+#[path = "build_support/shader_defines.rs"]
+mod shader_defines;
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
 use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The window icon: `Icons/ViceCity.ico` of the program folder, when it is there (it is not in git); an empty
-    // file otherwise, and the windows then keep the default icon.
-    {
-        let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let ico = manifest.join("../../../Icons/ViceCity.ico");
-        println!("cargo:rerun-if-changed={}", ico.display());
-        let out =
-            std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("window_icon.ico");
-        std::fs::write(&out, std::fs::read(&ico).unwrap_or_default()).unwrap();
-        // The same icon as the program file's own icon (Explorer, shortcuts): a resource file made with the
-        // Windows SDK's rc.exe when the SDK and the icon are there; skipped otherwise.
-        if out.metadata().is_ok_and(|m| m.len() > 0)
-            && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-        {
-            let dir = out.parent().unwrap();
-            let rc = dir.join("icon.rc");
-            std::fs::write(
-                &rc,
-                format!(
-                    "1 ICON \"{}\"\r\n",
-                    out.display().to_string().replace('\\', "/")
-                ),
-            )
-            .unwrap();
-            let kits = std::path::PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-            let mut versions: Vec<_> = std::fs::read_dir(&kits)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.join("x64/rc.exe").exists())
-                .collect();
-            versions.sort();
-            if let Some(v) = versions.last() {
-                let res = dir.join("icon.res");
-                let ok = std::process::Command::new(v.join("x64/rc.exe"))
-                    .arg("/nologo")
-                    .arg(format!("/fo{}", res.display()))
-                    .arg(&rc)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if ok {
-                    println!("cargo:rustc-link-arg-bins={}", res.display());
-                } else {
-                    println!(
-                        "cargo:warning=rc.exe failed: the program file keeps the default icon"
-                    );
-                }
-            }
-        }
-    }
+    source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -129,27 +130,40 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Walks `dir` for the shaders' inputs: a rerun line for every file the
+/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// and the newest include's modification time, since every `.hlsl` output
+/// depends on any include.
+fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("hlsli" | "h")
-        ) {
+            shader_inputs(&path, newest);
+            continue;
+        }
+        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if matches!(kind, "hlsli" | "h") {
             *newest = (*newest).max(modified(&path));
         }
     }
 }
 
+/// The compiler: a file's path wherever one can be told, so that it is
+/// watched (`replacements`) and the file watched is the file run.
 fn dxc() -> PathBuf {
-    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+    let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
+    if let Some(named) = &named
+        && !dxc_path::is_bare(named)
+    {
         return named.into();
     }
-    #[cfg(windows)]
-    {
+    if cfg!(windows) && named.is_none() {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
             .into_iter()
@@ -163,7 +177,17 @@ fn dxc() -> PathBuf {
             return newest;
         }
     }
-    "dxc".into()
+    // A bare name (`DXC=dxc`, or no `DXC` and no Windows Kits) is looked for
+    // on the path here, not left to the system when dxc is started: cargo
+    // watches files, so only a file found now can be watched, and a path
+    // that changes gives another one.
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=PATHEXT");
+    let name = named.unwrap_or_else(|| "dxc".into());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let pathext = cfg!(windows).then(|| std::env::var("PATHEXT").unwrap_or_default());
+    dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file)
+        .unwrap_or_else(|| name.into())
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
@@ -175,6 +199,9 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    defines: &[&str],
+    rt_counts: bool,
+    native_f16_io: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -186,6 +213,7 @@ fn compile(
         "main",
         "-HV",
         "2021",
+        "-enable-16bit-types",
         opt_flag,
         "-Qstrip_reflect",
         "-Qstrip_debug",
@@ -194,6 +222,17 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DVICECITY_VIEW_HEAP_SIZE={size}u"));
+    }
+    if rt_counts {
+        command.arg("-DVICECITY_RT_COUNTS=1");
+    }
+    if native_f16_io {
+        command.arg("-DVICECITY_NATIVE_F16_IO=1");
+    }
+    for def in defines {
+        if *def != "-DVICECITY_RT_COUNTS=1" {
+            command.arg(def);
+        }
     }
     let run = command
         .arg(from)
@@ -234,21 +273,76 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
+    // The dxc defines the outputs were compiled with, in a file beside the output folder (that
+    // folder is packaged whole): another set (a diagnostics build after a plain one, or the other
+    // way) compiles every replacement again.
+    let stamp = out.with_extension("defines");
+    let defines = shader_defines::defines(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some());
+    let defines_stamp = shader_defines::stamp(&defines);
+    let previous = std::fs::read_to_string(&stamp).ok();
+    let same_defines = shader_defines::same(&defines, previous.as_deref());
+    if !same_defines {
+        let _ = std::fs::remove_file(&stamp);
+    }
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", stamp.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=VICECITY_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIAGNOSTICS");
+    // The compiler is an input too: a newer dxc can emit different DXIL, and
+    // an output kept from the old one would never be rebuilt. The compiler's
+    // file is watched (`dxc` finds the one a bare name has on the path, and
+    // watches `PATH` then); `DXC` itself is watched above. One that is no
+    // file cannot be watched: say so, since its outputs are not rebuilt when
+    // it is replaced.
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    } else {
+        println!(
+            "cargo:warning=dxc ({}) is not a file found by DXC, the Windows Kits or PATH: the compiler is not \
+             cache-tracked, so replacing it does not rebuild target/shader-replace; name its file in DXC",
+            compiler.display()
+        );
+    }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
         )
     });
+    // `source_files` lists one directory: a subdirectory under it would be
+    // skipped without a word, so refuse it instead of building a smaller set.
+    for path in &files {
+        if path.is_dir() {
+            panic!(
+                "{}: subdirectories under shaders/replace are not compiled; move its files up",
+                path.display()
+            );
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    shader_inputs(&shaders, &mut include);
+    // The compiler and build script are inputs like an include: an output older
+    // than either is rebuilt, so a dxc or compile-flag update does not keep stale DXIL.
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
+    include = include.max(modified(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"),
+    ));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(
+        PathBuf,
+        PathBuf,
+        &'static str,
+        Option<u32>,
+        &'static str,
+        bool,
+        bool,
+    )> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) = (
             path.file_stem().and_then(|s| s.to_str()),
@@ -268,6 +362,17 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            // A `.views`/`.interface` is data for the `.hlsl` of the same
+            // name (the stem): one without it would be copied for nothing.
+            let source = sources.join(format!("{name}.hlsl"));
+            if !source.is_file() {
+                failed.push(format!(
+                    "{}: no source named {}",
+                    path.display(),
+                    source.display()
+                ));
+                continue;
+            }
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -278,19 +383,28 @@ fn replacements() {
         }
         let source =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source
-            .lines()
-            .any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
+        let uses_rt_counts =
+            shader_sources::mentions(&source, &sources, "VICECITY_RT_COUNTS", &mut |include| {
+                std::fs::read_to_string(include).ok()
+            });
+        let uses_native_f16_io = source.contains("VICECITY_NATIVE_F16_IO");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> =
-            [(out.clone(), uses_layout.then_some(1_000_000), "-O3")]
+        let counted = out.join("rt-counts");
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> =
+            [(out.clone(), uses_layout.then_some(1_000_000), "-O3", false)]
                 .into_iter()
-                .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
+                .chain(
+                    uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)),
+                )
                 .chain(needs_nvidia_od.then(|| {
                     (
                         out.join("nvidia-od"),
                         uses_layout.then_some(1_000_000),
                         "-Od",
+                        false,
                     )
                 }))
                 .chain((needs_nvidia_od && uses_layout).then(|| {
@@ -298,19 +412,42 @@ fn replacements() {
                         out.join("nvidia-od").join("heap-2097152"),
                         Some(2_097_152),
                         "-Od",
+                        false,
                     )
                 }))
+                .chain(uses_rt_counts.then(|| {
+                    (
+                        counted.clone(),
+                        uses_layout.then_some(1_000_000),
+                        "-O3",
+                        true,
+                    )
+                }))
+                .chain(
+                    (uses_rt_counts && uses_layout)
+                        .then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)),
+                )
                 .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, rt_counts) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if same_defines
+                && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
-            jobs.push((path.clone(), to, profile, heap_size, opt_flag));
+            jobs.push((
+                path.clone(),
+                to,
+                profile,
+                heap_size,
+                opt_flag,
+                rt_counts,
+                uses_native_f16_io,
+            ));
         }
-        // For a card without DXR, the programs that trace are built a second time with ray
-        // queries that meet nothing (`no_ray_query.hlsli`).
+        // For a card without DXR (the GTX 1650), the programs that trace are built a second time with ray
+        // queries that meet nothing (`no_ray_query.hlsli`). (ViceCity's own; AMER has no such variant.)
         if source.contains("RayQuery<") {
             let dir = out.join("no-ray-query");
             let heaps = [(dir.clone(), uses_layout.then_some(1_000_000))]
@@ -330,12 +467,19 @@ fn replacements() {
                 );
                 std::fs::write(&wrapper, text)
                     .unwrap_or_else(|e| panic!("{}: {e}", wrapper.display()));
-                jobs.push((wrapper, to, profile, heap_size, "-O3"));
+                jobs.push((
+                    wrapper,
+                    to,
+                    profile,
+                    heap_size,
+                    "-O3",
+                    false,
+                    uses_native_f16_io,
+                ));
             }
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| {
@@ -349,12 +493,29 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(ref from, ref to, profile, heap_size, opt_flag)) =
-                            jobs.get(index)
+                        let Some(&(
+                            ref from,
+                            ref to,
+                            profile,
+                            heap_size,
+                            opt_flag,
+                            rt_counts,
+                            native_f16_io,
+                        )) = jobs.get(index)
                         else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(
+                            &compiler,
+                            from,
+                            to,
+                            profile,
+                            heap_size,
+                            opt_flag,
+                            &defines,
+                            rt_counts,
+                            native_f16_io,
+                        ) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -370,4 +531,8 @@ fn replacements() {
         "replacement shaders:\n{}",
         failed.join("\n")
     );
+    if !same_defines {
+        std::fs::write(&stamp, &defines_stamp)
+            .unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
 }

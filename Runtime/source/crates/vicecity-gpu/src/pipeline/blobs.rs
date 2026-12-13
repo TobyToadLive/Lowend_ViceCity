@@ -42,9 +42,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{AcqRel, Relaxed, Release},
+};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -278,6 +281,32 @@ fn blobs_switch(value: Option<&str>) -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Builds a byte slice from a raw blob pointer and length: empty when `ptr` is null, `len` is
+/// 0, or `len` is over `isize::MAX` (more than a slice may hold).
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// `blob`'s bytes, for as long as `blob` is borrowed: empty when its pointer is null or its
+/// size is 0 or over `isize::MAX`. Callers treat empty as no blob.
+///
+/// # Safety
+/// The blob's pointer and size, where they pass those checks, describe bytes the blob keeps
+/// readable and unmoved while it is alive (the `ID3DBlob` contract).
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+}
+
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
@@ -308,8 +337,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -682,6 +710,11 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// Peak bytes queued for the writer ([`QUEUED_BYTES`]); blobs dropped for
+    /// want of room; pipeline-worker waits for room (>= 1 ms).
+    queue_bytes_peak: AtomicU64,
+    no_room: AtomicU64,
+    room_wait: Timed,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -706,6 +739,9 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes_peak: AtomicU64::new(0),
+    no_room: AtomicU64::new(0),
+    room_wait: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -866,13 +902,8 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+    // SAFETY: the blob's own bytes, alive until it is released.
+    Ok(Arc::from(unsafe { blob_bytes(&blob) }))
 }
 
 /// What the writer is given.
@@ -890,15 +921,119 @@ enum Job {
     Created,
 }
 
+/// The bytes of the blobs handed to the writer and not written yet, and the
+/// pipeline workers waiting for room among them (`PR #153` / `#129`).
+struct ByteGate {
+    bytes: Mutex<u64>,
+    room: Condvar,
+}
+
+impl ByteGate {
+    const fn new() -> ByteGate {
+        ByteGate {
+            bytes: Mutex::new(0),
+            room: Condvar::new(),
+        }
+    }
+
+    /// Counts `len` bytes in once they fit under `cap`, waiting up to
+    /// `patience` for the writer to make room. A blob larger than `cap` goes
+    /// when nothing else is queued so no blob can deadlock.
+    fn acquire(&self, len: u64, cap: u64, patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *bytes == 0 || bytes.saturating_add(len) <= cap {
+                *bytes = bytes.saturating_add(len);
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            bytes = self
+                .room
+                .wait_timeout(bytes, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn release(&self, len: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_sub(len);
+        self.room.notify_all();
+    }
+
+    fn queued(&self) -> u64 {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static QUEUED_BYTES: ByteGate = ByteGate::new();
+const QUEUE_CAP: u64 = 256 << 20;
+const QUEUE_FLOOR: u64 = 16 << 20;
+const ROOM_PATIENCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this pipeline worker so its blobs wait up to [`ROOM_PATIENCE`] for
+/// writer queue room; title threads never block and skip caching when full.
+pub(crate) fn waits_for_room() {
+    WAITS_FOR_ROOM.set(true);
+}
+
+fn room_patience() -> Duration {
+    if WAITS_FOR_ROOM.get() {
+        ROOM_PATIENCE
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Bounds queued blob bytes to `min(256 MiB, commit_headroom / 8)` with a `16 MiB` floor.
+fn queue_cap(headroom: Option<u64>) -> u64 {
+    headroom.map_or(QUEUE_CAP, |h| (h / 8).clamp(QUEUE_FLOOR, QUEUE_CAP))
+}
+
+/// Set by [`save_soon`] so the writer flushes the creations list ahead of queued entries.
+static CREATED_WANTED: AtomicBool = AtomicBool::new(false);
+
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let len = blob.len() as u64;
+    let cap = queue_cap(crate::host::available_commit_headroom());
+    let patience = room_patience();
+    let began = Instant::now();
+    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let waited = began.elapsed();
+    if waited >= Duration::from_millis(1) {
+        COUNTS.room_wait.add(waited);
+    }
+    if !room {
+        if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                queued_mb = QUEUED_BYTES.queued() >> 20,
+                cap_mb = cap >> 20,
+                waited_ms = patience.as_millis() as u64,
+                "pipeline blobs: writer queue full under commit backpressure, blob skipped (will compile again if needed)"
+            );
+        }
+        return;
+    }
+    COUNTS
+        .queue_bytes_peak
+        .fetch_max(QUEUED_BYTES.queued(), Relaxed);
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS
         .queue_peak
@@ -912,6 +1047,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        QUEUED_BYTES.release(len);
     }
 }
 
@@ -926,8 +1062,10 @@ pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
 }
 
-/// Removes a completed job's blob if a later job has not replaced it.
+/// Removes a completed job's blob if a later job has not replaced it, and
+/// releases its bytes from [`QUEUED_BYTES`].
 fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+    QUEUED_BYTES.release(blob.len() as u64);
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending
         .get(name)
@@ -951,15 +1089,16 @@ fn send(job: Job) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             for job in jobs {
+                if CREATED_WANTED.swap(false, AcqRel) {
+                    save_created();
+                    say("a save of the list");
+                }
                 match job {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
+                    Job::Created => {}
                 }
             }
         });
@@ -1034,6 +1173,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+    CREATED_WANTED.store(true, Release);
     send(Job::Created);
 }
 
@@ -1092,6 +1232,9 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_bytes_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
+        no_room = COUNTS.no_room.load(Relaxed),
+        room_waits = %COUNTS.room_wait.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
