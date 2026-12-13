@@ -99,7 +99,23 @@ try {
     Check 'a download that does not match its checksum is refused and nothing changes' "$($bad.Ok)|$($bad.Message -match 'checksum')|$((Get-Content (Join-Path $inst 'Runtime\bin\vicecity.exe')))" 'False|True|old'
     $env:VICECITY_RELEASES_URL = Uri-Of (Join-Path $relDir 'missing.json')
     Check 'release mode: an unreachable list is Offline, not a crash' (Get-VcUpdateStatus $inst).State 'Offline'
-    Remove-Item Env:VICECITY_RELEASES_URL
+    # a release with NO SHA256SUMS.txt: the checksum GitHub records for the asset (its digest) is used
+    $json2 = @(@{ tag_name = 'v1.1.0'; draft = $false; assets = @(@{ name = 'ViceCity-Portable-1.1.0.zip'; browser_download_url = (Uri-Of $zip); digest = ('sha256:' + $hash) }) }) | ConvertTo-Json -Depth 6
+    $json2File = Join-Path $relDir 'releases-digest.json'; $json2 | Set-Content $json2File -Encoding UTF8
+    $env:VICECITY_RELEASES_URL = Uri-Of $json2File
+    $okd = Install-VcReleaseUpdate $inst -NoApply
+    Check 'a release without SHA256SUMS.txt is checked against the asset digest' "$($okd.Ok)|$(Test-Path (Join-Path $okd.Stage 'Runtime\bin\vicecity.exe'))" 'True|True'
+    if ($okd.Tmp) { Remove-Item $okd.Tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    $json3 = @(@{ tag_name = 'v1.1.0'; draft = $false; assets = @(@{ name = 'ViceCity-Portable-1.1.0.zip'; browser_download_url = (Uri-Of $zip); digest = ('sha256:' + ('1' * 64)) }) }) | ConvertTo-Json -Depth 6
+    $json3File = Join-Path $relDir 'releases-baddigest.json'; $json3 | Set-Content $json3File -Encoding UTF8
+    $env:VICECITY_RELEASES_URL = Uri-Of $json3File
+    $badd = Install-VcReleaseUpdate $inst -NoApply
+    Check 'a wrong asset digest is refused' "$($badd.Ok)|$($badd.Message -match 'checksum')" 'False|True'
+    $json4 = @(@{ tag_name = 'v1.1.0'; draft = $false; assets = @(@{ name = 'ViceCity-Portable-1.1.0.zip'; browser_download_url = (Uri-Of $zip) }) }) | ConvertTo-Json -Depth 6
+    $json4File = Join-Path $relDir 'releases-nosum.json'; $json4 | Set-Content $json4File -Encoding UTF8
+    $env:VICECITY_RELEASES_URL = Uri-Of $json4File
+    $nos = Install-VcReleaseUpdate $inst -NoApply
+    Check 'no digest and no SHA256SUMS.txt: refused (never installs an unchecked download)' "$($nos.Ok)" 'False'    Remove-Item Env:VICECITY_RELEASES_URL
 } finally {
     if ($had) { $bak | Set-Content $ini -Encoding UTF8 } elseif (Test-Path $ini) { Remove-Item $ini }
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

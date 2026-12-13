@@ -1,0 +1,29 @@
+name: Mac installer (.pkg)
+# Builds ViceCity-Mac-<version>.pkg on a GitHub-hosted Mac from the release's portable zip, installs it there as a test, and attaches it to the release.
+# Run it from the Actions tab (Run workflow) or through the API after the portable zip of that version is on the release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without the v, for example 1.0.0'
+        required: true
+        default: '1.0.0'
+permissions:
+  contents: write
+jobs:
+  pkg:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the portable zip of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v${{ inputs.version }}" --pattern "ViceCity-Portable-${{ inputs.version }}.zip" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP"
+      - name: Build the installer package
+        run: bash Runtime/installers/mac/build-pkg.sh "$RUNNER_TEMP/ViceCity-Portable-${{ inputs.version }}.zip" "${{ inputs.version }}" "$RUNNER_TEMP/out"
+      - name: Test it - install on this Mac and check the result
+        run: bash Runtime/installers/mac/test-pkg.sh "$RUNNER_TEMP/out/ViceCity-Mac-${{ inputs.version }}.pkg"
+      - name: Attach the package to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v${{ inputs.version }}" "$RUNNER_TEMP/out/ViceCity-Mac-${{ inputs.version }}.pkg" --clobber --repo "$GITHUB_REPOSITORY"

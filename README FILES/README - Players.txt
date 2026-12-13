@@ -27,12 +27,13 @@ INSTALLING (four downloads on the repository's Releases page; they all hold the 
  A. ViceCity-Setup-<version>.exe  the installer: pick a folder (it asks for administrator rights only if the folder needs
                                   them), it unpacks, checks this PC, fetches the vendor files, and opens the launcher.
  B. ViceCity-Portable-<version>.zip  unpack it anywhere you can write and double-click ViceCity.exe. No administrator rights.
- Windows may warn "unknown publisher": the files are not code-signed yet. The checksums are in SHA256SUMS.txt.
+ Windows may warn "unknown publisher": the files are not code-signed yet (click "More info", then "Run anyway").
  C. ViceCity-Linux-<version>.tar.gz   Linux package (EXPERIMENTAL, not tested on a real Linux PC yet): unpack it, run "bash install.sh";
                                        it uses Wine or Proton (vkd3d-proton) and tells you what is missing. INSTALL.txt inside.
- D. ViceCity-Mac-<version>.zip         Mac package (EXPERIMENTAL, not tested on a real Mac yet, Apple silicon): unzip it, run
-                                       "bash install.command"; it uses Apple's Game Porting Toolkit or CrossOver. INSTALL.txt inside.
- All four downloads are on the repository's Releases page; every file is listed in SHA256SUMS.txt.
+ D. ViceCity-Mac-<version>.pkg         Mac installer (EXPERIMENTAL, not tested with the game on a real Mac yet, Apple silicon): double-click it. It puts the program in
+                                       Applications (ViceCity and ViceCity.app), installs Rosetta if missing, and needs Apple's Game Porting Toolkit or CrossOver to run Windows
+                                       programs. It is not signed with an Apple developer ID yet: right-click the file, choose Open, then Open again.
+ All four downloads are on the repository's Releases page.
 
 
 UPDATING

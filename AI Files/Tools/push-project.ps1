@@ -46,7 +46,7 @@ $staged = @($staged | Where-Object { $_ -notmatch $shipAi })      # the rules be
 $bad = @($staged | Select-String -CaseSensitive:$false '\.(exe|dll|pdb|zip|mkv|ttpf|md|mdx|markdown)$|(^|/)\.(kilo|claude|agents|opencode|cursor|aider|continue|windsurf|codex)|(^|/)(CLAUDE|AGENTS|GEMINI)|chat|transcript|conversation')
 $bad += @($staged | Select-String -CaseSensitive '^Game/(?!START HERE\.txt$)|^AI Files/|^GitHub/|^Tests/(?!About the test folders\.txt$)|^Runtime/(Caches|Data|bin|logs|Icons|source/target)/')
 $bad = @($bad | Where-Object { "$_" -ne 'ViceCity.exe' })      # the launcher exe is the one binary that belongs in the repo
-$bad += @($staged | Select-String -CaseSensitive '(^|/)(\.gitignore|\.gitattributes|\.gitkeep)$|(^|/)\.github/')   # git files live in AI Files\Tools
+$bad += @($staged | Select-String -CaseSensitive '(^|/)(\.gitignore|\.gitattributes|\.gitkeep)$|(^|/)\.github/(?!workflows/mac-pkg\.yml$)')   # git files live in AI Files\Tools (the one workflow that builds the Mac installer is allowed)
 if ($bad.Count) { git reset -q; throw "refusing to push binaries, game files, .md files, AI-tool folders, chat logs, stray git files, or anything inside Game/AI Files/GitHub/Tests/Caches/Data/bin: $($bad -join ', ')" }
 
 # ---- guard 1b: what ships from AI Files: only the allow-listed paths, and no secret, profile path or e-mail address in them

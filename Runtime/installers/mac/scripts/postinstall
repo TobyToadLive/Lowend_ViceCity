@@ -1,0 +1,11 @@
+#!/bin/bash
+# Runs as root at the end of the install. It makes the install folder belong to the person who is logged in (the game folder must be writable for
+# them), and on Apple silicon installs Rosetta if it is missing. It never fails the install: the first launch tells the user what is still needed.
+CONSOLE_USER="$(/usr/bin/stat -f%Su /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
+  /usr/sbin/chown -R "$CONSOLE_USER":staff /Applications/ViceCity /Applications/ViceCity.app 2>/dev/null || true
+fi
+if [ ! -e /tmp/vicecity-skip-rosetta ] && [ "$(/usr/bin/uname -m)" = "arm64" ] && ! /usr/bin/pgrep -q oahd; then
+  /usr/sbin/softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+fi
+exit 0

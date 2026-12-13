@@ -38,7 +38,7 @@ function Invoke-VcGit([string]$Repo, [string[]]$GitArgs, [int]$TimeoutMs = 25000
 
 # ---- RELEASE MODE: a copy made by the installer or the portable zip has no .git; it updates from the Releases page instead ----
 # Runtime\version.txt (written by make-release.ps1) says which version this copy is. The newest release is read from the repository's Releases
-# (VICECITY_RELEASES_URL overrides the address: the tests use a local file). The update is the portable zip, checked against SHA256SUMS.txt, unpacked
+# (VICECITY_RELEASES_URL overrides the address: the tests use a local file). The update is the portable zip, checked against its SHA-256 (the digest GitHub records for the asset, or SHA256SUMS.txt), unpacked
 # into a temporary folder, and put over this folder by update-apply.ps1 once the launcher has closed (profiles, saves, caches, settings stay).
 $script:VcReleasesUrl = 'https://api.github.com/repos/TobyToadLive/Lowend_ViceCity/releases'
 
@@ -105,14 +105,19 @@ function Install-VcReleaseUpdate([string]$Workspace, [switch]$NoApply) {
     if ($curV -and $best.Version -le $curV) { return @{ Ok = $true; Changed = @(); NeedsBuild = $false; Restart = $false; Message = 'Already up to date.' } }
     $zipAsset = @($best.Release.assets | Where-Object { $_.name -like 'ViceCity-Portable-*.zip' }) | Select-Object -First 1
     $sumAsset = @($best.Release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }) | Select-Object -First 1
-    if (-not $zipAsset -or -not $sumAsset) { return (& $fail 'the release has no portable zip or no SHA256SUMS.txt.') }
+    if (-not $zipAsset) { return (& $fail 'the release has no portable zip.') }
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('vicecity-update-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
-        Save-VcDownload $sumAsset.browser_download_url (Join-Path $tmp 'SHA256SUMS.txt')
+        # the expected checksum: the one GitHub records for the file (the asset's digest), or a SHA256SUMS.txt asset when a release has one
+        $want = ''
+        if ($zipAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') { $want = $Matches[1].ToLower() }
+        elseif ($sumAsset) {
+            Save-VcDownload $sumAsset.browser_download_url (Join-Path $tmp 'SHA256SUMS.txt')
+            $line = Get-Content (Join-Path $tmp 'SHA256SUMS.txt') | Where-Object { $_ -match [regex]::Escape($zipAsset.name) } | Select-Object -First 1
+            $want = if ($line) { ($line -split '\s+')[0].ToLower() } else { '' }
+        }
         Save-VcDownload $zipAsset.browser_download_url (Join-Path $tmp $zipAsset.name)
-        $line = Get-Content (Join-Path $tmp 'SHA256SUMS.txt') | Where-Object { $_ -match [regex]::Escape($zipAsset.name) } | Select-Object -First 1
-        $want = if ($line) { ($line -split '\s+')[0].ToLower() } else { '' }
         $got = (Get-FileHash (Join-Path $tmp $zipAsset.name) -Algorithm SHA256).Hash.ToLower()
         if (-not $want -or $want -ne $got) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; return (& $fail 'the download does not match its checksum (it may be damaged). Nothing was changed.') }
         $stage = Join-Path $tmp 'tree'
