@@ -14,7 +14,8 @@ if ($WaitPid -gt 0) {
     $p = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
     if ($p) { [void]$p.WaitForExit(60000) }
 }
-Get-Process vicecity, vicecity-x, vicecity-diag -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# (the GAME only, from a bin folder: the launcher ViceCity.exe has the same name once case is ignored and is already closing; see Get-VcGameProcess)
+Get-Process vicecity, vicecity-x, vicecity-diag -ErrorAction SilentlyContinue | Where-Object { $p = $null; try { $p = $_.Path } catch { }; -not ($p -and ((Split-Path -Leaf (Split-Path -Parent $p)) -ine 'bin')) } | Stop-Process -Force -ErrorAction SilentlyContinue
 $xd = @('Game', 'Tests', 'Runtime\Data', 'Runtime\logs', 'Runtime\bin\dlss', 'Runtime\bin\fsr', 'Runtime\bin\D3D12') | ForEach-Object { Join-Path $Target $_ }
 $xf = @('vicecity.ini', 'controls.ini', 'settings.ini')
 $code = 0

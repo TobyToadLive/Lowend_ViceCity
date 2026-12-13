@@ -116,6 +116,17 @@ try {
     $env:VICECITY_RELEASES_URL = Uri-Of $json4File
     $nos = Install-VcReleaseUpdate $inst -NoApply
     Check 'no digest and no SHA256SUMS.txt: refused (never installs an unchecked download)' "$($nos.Ok)" 'False'    Remove-Item Env:VICECITY_RELEASES_URL
+    # the launcher (ViceCity.exe in the install folder) is NOT the game; the game (vicecity.exe in a bin folder) is
+    $fake = Join-Path $tmp 'fake'; New-Item -ItemType Directory -Force (Join-Path $fake 'Runtime\bin') | Out-Null
+    Copy-Item "$env:WINDIR\System32\ping.exe" (Join-Path $fake 'ViceCity.exe') -Force; Copy-Item "$env:WINDIR\System32\ping.exe" (Join-Path $fake 'Runtime\bin\vicecity.exe') -Force
+    $pl = Start-Process (Join-Path $fake 'ViceCity.exe') -ArgumentList '-n', '40', '127.0.0.1' -PassThru -WindowStyle Hidden
+    Start-Sleep 1
+    $other = @(Get-VcGameProcess | Where-Object { $_.Id -eq $pl.Id }).Count
+    Check 'the launcher process (ViceCity.exe) is not taken for the running game' $other 0
+    $pg = Start-Process (Join-Path $fake 'Runtime\bin\vicecity.exe') -ArgumentList '-n', '40', '127.0.0.1' -PassThru -WindowStyle Hidden
+    Start-Sleep 1
+    Check 'the game process (vicecity.exe in bin) is found' (@(Get-VcGameProcess | Where-Object { $_.Id -eq $pg.Id }).Count) 1
+    Stop-Process -Id $pl.Id, $pg.Id -Force -ErrorAction SilentlyContinue
 } finally {
     if ($had) { $bak | Set-Content $ini -Encoding UTF8 } elseif (Test-Path $ini) { Remove-Item $ini }
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

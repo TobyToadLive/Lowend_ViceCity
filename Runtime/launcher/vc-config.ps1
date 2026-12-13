@@ -1,4 +1,4 @@
-# vc-config.ps1: reads and writes the one settings file of this PC, config\vicecity.ini. Dot-source it:  . "$PSScriptRoot\vc-config.ps1"
+﻿# vc-config.ps1: reads and writes the one settings file of this PC, config\vicecity.ini. Dot-source it:  . "$PSScriptRoot\vc-config.ps1"
 #   Get-VcConfig                      all settings as a hashtable (defaults, then what config\vicecity.ini says)
 #   Set-VcConfigValue game_dir 'D:\G' change or add one line; other lines and comments stay
 #   Read-VcIni <file>                 any key = value file (presets use the same format)
@@ -71,4 +71,14 @@ function Get-VcMemory {
     $headWarn = ''
     if ($free -lt 24) { $headWarn = "Only $free GB of memory are free for the game right now (other programs hold $([math]::Round($limit - $free, 1)) GB; the game asks for 20-35 GB). Close big programs (a browser with many tabs, an AI model, a video editor) or the game may slow to a crawl." }
     [pscustomobject]@{ RamGB = $ram; PageFileGB = $limit - $ram; CommitLimitGB = $limit; Warn = $warn; FreeGB = $free; NeedPageFileGB = $need; Advice = $advice; HeadroomWarn = $headWarn }
+}
+
+# The GAME's processes: vicecity.exe (and -x, -diag) from a "bin" folder. NOT the launcher: ViceCity.exe in the install folder has the same
+# name once case is ignored (PowerShell's Get-Process and Windows do), so a plain Get-Process vicecity finds the launcher itself and the updater
+# took it for the running game. A process whose folder can not be read counts as the game (better to ask the user to close it than to overwrite it).
+function Get-VcGameProcess {
+    Get-Process vicecity, vicecity-x, vicecity-diag -ErrorAction SilentlyContinue | Where-Object {
+        $p = $null; try { $p = $_.Path } catch { }
+        -not ($p -and ((Split-Path -Leaf (Split-Path -Parent $p)) -ine 'bin'))
+    }
 }

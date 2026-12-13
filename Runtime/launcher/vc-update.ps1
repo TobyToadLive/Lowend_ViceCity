@@ -1,4 +1,4 @@
-﻿# vc-update.ps1: "is there a newer version of ViceCity in the repository?" for the launcher. Dot-source it (needs vc-config.ps1 first):
+# vc-update.ps1: "is there a newer version of ViceCity in the repository?" for the launcher. Dot-source it (needs vc-config.ps1 first):
 #   Get-VcUpdateStatus [workspace]   look at the repository this folder came from (git fetch) and say whether it is behind
 #   Install-VcUpdate [workspace]     git pull --ff-only, then flag what the update makes necessary (program rebuild, graphics cache)
 #   Set-VcUpdateFlags <changed files>   the flags alone (used by Install-VcUpdate; tests call it)
@@ -98,7 +98,7 @@ function Get-VcReleaseStatus([string]$Workspace) {
 # -NoApply: stop after unpacking and return the staging folder (tests).
 function Install-VcReleaseUpdate([string]$Workspace, [switch]$NoApply) {
     $fail = { param($m) return @{ Ok = $false; Changed = @(); NeedsBuild = $false; Restart = $false; Message = "The update was not installed: $m" } }
-    if (Get-Process vicecity, vicecity-x, vicecity-diag -ErrorAction SilentlyContinue) { return (& $fail 'the game is running. Close it first, then try again.') }
+    if (Get-VcGameProcess) { return (& $fail 'the game is running. Close it first, then try again.') }
     $curV = ConvertTo-VcVersion (Get-VcInstalledVersion $Workspace)
     try { $best = Get-VcNewestRelease (Get-VcReleaseList) } catch { return (& $fail 'the Releases page could not be read.') }
     if (-not $best) { return @{ Ok = $true; Changed = @(); NeedsBuild = $false; Restart = $false; Message = 'Already up to date.' } }
