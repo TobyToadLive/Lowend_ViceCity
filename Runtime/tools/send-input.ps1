@@ -51,6 +51,6 @@ function Save-GameWindow([string]$Path) {
     [void][VcCap.Pw]::PrintWindow($p.MainWindowHandle, $hdc, 2); $g.ReleaseHdc($hdc); $g.Dispose()
     $bmp.Save($Path); $bmp.Dispose(); return $true
 }
-function Key([string]$n,[int]$hold=70){ if($script:VcNoInput -or -not (InFront)){ $script:Skipped++; return }; [G]::Key([uint16]$codes[$n],$false); Start-Sleep -Milliseconds $hold; [G]::Key([uint16]$codes[$n],$true) }
+function Key([string]$n,[int]$hold=70){ if($script:VcNoInput){ Start-Sleep -Milliseconds $hold; return }; if(-not (InFront)){ $script:Skipped++; return }; [G]::Key([uint16]$codes[$n],$false); Start-Sleep -Milliseconds $hold; [G]::Key([uint16]$codes[$n],$true) }
 # Turn the camera by $dx mouse counts over $ms.
-function Pan([int]$dx,[int]$ms=1500){ if($script:VcNoInput -or -not (InFront)){ $script:Skipped++; return }; $n=[int]($ms/30); for($i=0;$i -lt $n;$i++){ [G]::Move([int]($dx/$n),0); Start-Sleep -Milliseconds 30 } }
+function Pan([int]$dx,[int]$ms=1500){ if($script:VcNoInput){ Start-Sleep -Milliseconds $ms; return }; if(-not (InFront)){ $script:Skipped++; return }; $n=[int]($ms/30); for($i=0;$i -lt $n;$i++){ [G]::Move([int]($dx/$n),0); Start-Sleep -Milliseconds 30 } }

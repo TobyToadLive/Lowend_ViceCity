@@ -3,23 +3,33 @@
 #   run-test.ps1 -Name b50 -Gpu 1               GTX 1650 (encodes on the 3050)
 #   run-test.ps1 -Name old -Old <package folder>  an OLDER package (bin\launch.ps1, logs\play.log: LARP v1.1.6 'Larp Runtime') on the same route, to compare speed.
 #                                               The old package's game-dir.txt must point at the game; its game window is closed at the end.
+#   run-test.ps1 -Name x -TestSet "VICECITY_PERF_OVERLAY=full","VICECITY_X=1"   extra VICECITY_* settings for this run (passed through start-game -Set)
+#   run-test.ps1 -Name x -Shots 75,90        short run: the scripted boot to the world, then window pictures (window-75.png, ...) at those seconds; no route, ends 3 s after the last
 #   run-test.ps1 -Name x -NoInput [-Seconds 100]  NO key, click or focus change: the game is started, watched through play.log, and its window is photographed
 #                                               (PrintWindow, window-30.png, -60, -90) - for when the PC is in use. The normal route sends keys ONLY while the game window
 #                                               is in front (Focus clicks only after Windows really brought it forward); after 3 refusals in a row the run aborts.
 # Output: Tests\AI\Recordings_Photos\<name>\ (video.mkv, play.log, sheet.png: one frame / 6 s) and
 # Tests\AI\Logs_Notes\<name>.log.
-param([string]$Name='run', [int]$Gpu=0, [string]$Extra='', [switch]$NoVideo, [string]$Old='', [switch]$Menu, [switch]$NoInput, [int]$Seconds=100)
+param([string]$Name='run', [int]$Gpu=0, [string]$Extra='', [switch]$NoVideo, [string]$Old='', [switch]$Menu, [switch]$NoInput, [int]$Seconds=100, [switch]$Keys, [string[]]$TestSet=@(), [int[]]$Shots=@())
 $tools=$PSScriptRoot                                  # ...\Runtime\tools
 $r=Split-Path -Parent $PSScriptRoot; $runtime=Split-Path -Parent $r   # $r = the program folder, $runtime = the workspace root (holds Tests\)
 $out=Join-Path $runtime "Tests\AI\Recordings_Photos\$Name"; New-Item -ItemType Directory -Force $out | Out-Null
 . "$tools\send-input.ps1"
-if ($NoInput) { $script:VcNoInput = $true }   # -NoInput: the game is started, watched through its log and photographed with PrintWindow; NO key, click or focus change is sent
+. "$tools\route-script.ps1"
+# Default: the game plays a SCRIPT of pad steps itself (VICECITY_INPUT_SCRIPT): no focus, no key, no click; the PC stays free. -Keys: the old keyboard route
+# (sent only while the game window is in front). -NoInput: nothing is pressed at all.
+$useScript = (-not $NoInput) -and (-not $Keys)
+if ($NoInput -or $useScript) { $script:VcNoInput = $true }
+if ($useScript) { $env:VICECITY_INPUT_SCRIPT = New-VcRouteScript (Join-Path $out 'route.vsc') -Menu:$Menu; "input script: $env:VICECITY_INPUT_SCRIPT" } else { Remove-Item Env:VICECITY_INPUT_SCRIPT -ErrorAction SilentlyContinue }   # -NoInput: the game is started, watched through its log and photographed with PrintWindow; NO key, click or focus change is sent
 . "$r\launcher\vc-config.ps1"; . "$r\launcher\vc-profiles.ps1"; . "$r\launcher\vc-record.ps1"   # the SAME recording settings the user has (Recording page of the launcher)
 $script:Skipped=0
 Get-Process vicecity,vicecity-diag,vicecity-x -EA SilentlyContinue | Stop-Process -Force
 Start-Sleep 2
 $logDir = if($Old){ Join-Path $Old 'logs' } else { Join-Path $r 'logs' }
 $launch="-SeriesS -NoRecord" + $(if($Gpu -eq 1){' -AdapterIndex 1'}) + " $Extra"
+# (start-game.ps1 deletes every VICECITY_* variable of the caller: the script and the test's settings go in through its own -Set "NAME=v;NAME2=v")
+if($useScript){ $setPairs = @("VICECITY_INPUT_SCRIPT=$env:VICECITY_INPUT_SCRIPT") + @($TestSet | Where-Object { $_ }); $launch += " -Set `"$($setPairs -join ';')`"" }
+elseif($TestSet){ $launch += " -Set `"$(@($TestSet) -join ';')`"" }
 
 $rec=$null; $recSet=$null
 if(-not $NoVideo){
@@ -35,15 +45,17 @@ $os=Get-CimInstance Win32_OperatingSystem; "commit before the run: {0:N1} of {1:
 $sw=[Diagnostics.Stopwatch]::StartNew()
 if($Old){ Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$Old\bin\launch.ps1`" -SeriesS" } else { Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$r\launcher\start-game.ps1`" $launch" }
 $world=0
-if($NoInput){
-  # no input at all: wait, note the world, photograph the window
+if($NoInput -or $Shots.Count){
+  # no input at all (-NoInput), or the scripted boot only (-Shots): wait, note the world, photograph the window
+  if($Shots.Count){ $Seconds=($Shots | Measure-Object -Maximum).Maximum + 3; $shotList=@($Shots | Sort-Object) } else { $shotList=@() }
   $next=30; $seen=$false
   while($sw.Elapsed.TotalSeconds -lt $Seconds){
     # (the window does not exist for the first seconds: wait on the PROCESS, stop early only if it was there and is gone)
     $any=@(Get-Process vicecity,vicecity-x,vicecity-diag -EA SilentlyContinue).Count -gt 0
     if($any){ $seen=$true } elseif($seen){ break }
     $g=Game; if($g -and $g.MainWindowTitle -match '(\d+) draws' -and [int]$Matches[1] -gt 1000 -and -not $world){ $world=[int]$sw.Elapsed.TotalSeconds }
-    if($sw.Elapsed.TotalSeconds -ge $next){ [void](Save-GameWindow "$out\window-$next.png"); $next+=30 }
+    if($shotList.Count){ if($sw.Elapsed.TotalSeconds -ge $shotList[0]){ [void](Save-GameWindow ("$out\window-{0}.png" -f $shotList[0])); $shotList=@($shotList | Select-Object -Skip 1) } }
+    elseif($sw.Elapsed.TotalSeconds -ge $next){ [void](Save-GameWindow "$out\window-$next.png"); $next+=30 }
     Start-Sleep 2
   }
 } else {
@@ -59,7 +71,7 @@ $s=0; Start-Sleep 4
 while($sw.Elapsed.TotalSeconds -lt 136 -and (Game) -and $script:Refused -lt 3){ Focus; $s++; Key @('enter','x')[$s % 2] 3000; Start-Sleep 3 }
 # the route (about 30 s), from the same moment each run
 $cpu=0
-if((Game) -and $script:Refused -lt 3){
+if((Game) -and $script:Refused -lt 3 -and -not ($Menu -and $useScript)){
   Focus; $c0=(Game).TotalProcessorTime.TotalSeconds; $t0=$sw.Elapsed.TotalSeconds
   Key w 2000; Pan 1200; Pan 1200; Key a 2000; Pan -1200; Key s 2500; Pan -1200; Pan -1200
   Key d 2500; Key w 3000; Pan 2400 3000; Key a 1500; Key w 2000; Pan -1200
@@ -67,7 +79,10 @@ if((Game) -and $script:Refused -lt 3){
 }
 }   # (end of the input route; -NoInput skipped it)
 if($script:Refused -ge 3){ "ABORTED: the game window could not be brought to the front 3 times (another window has the focus). No key or click was sent to it; nothing was typed into your windows." }
-if($Menu -and (Game) -and -not $NoInput -and $script:Refused -lt 3){   # the in-game settings screen: ~ opens, the picture is taken, a click on the second tab, F10 does nothing, ~ closes
+if($Menu -and $useScript -and (Game)){   # the settings screen through the pad script (route-script.ps1 -Menu): window pictures at the script's moments, no focus needed
+  foreach($tt in 142,146,150,154,158){ while($sw.Elapsed.TotalSeconds -lt $tt -and (Game)){ Start-Sleep -Milliseconds 300 }; if(Game){ [void](Save-GameWindow ("$out\menu-{0}.png" -f $tt)) } }
+}
+if($Menu -and -not $useScript -and -not $NoInput -and (Game) -and $script:Refused -lt 3){   # the in-game settings screen: ~ opens, the picture is taken, a click on the second tab, F10 does nothing, ~ closes
   Add-Type -AssemblyName System.Drawing
   function Shot($n){ $b=New-Object Drawing.Bitmap 2560,1080; $g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$b.Size); $b.Save("$out\$n.png"); $g.Dispose(); $b.Dispose() }
   Focus; Shot 'menu-0-before'; Key grave; Start-Sleep 2; Shot 'menu-1-open'; Start-Sleep 3; Shot 'menu-2-open-3s-later'
