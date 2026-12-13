@@ -4,6 +4,11 @@
 #   make-release.ps1 -Build                 rebuild bin\vicecity.exe from the source first (cargo build --release, hwrt subrender)
 #   make-release.ps1 -SkipTests             do not run the tests (for a quick re-pack of what was already tested)
 #   make-release.ps1 -Out D:\Releases       where the files go (default <root>\GitHub\Releases, which stays on this PC)
+#   make-release.ps1 -Sign                  code-sign the Windows files (ViceCity.exe, vicecity.exe, the installer) with signtool. The certificate is the
+#                                           OWNER's: set the environment variable VICECITY_SIGN_ARGS to the signtool arguments that pick it, WITHOUT the file names,
+#                                           e.g. '/fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 <thumbprint>' (a certificate in the Windows store;
+#                                           a hardware token or a cloud service such as Azure Trusted Signing is used the same way: its own /dlib or /csp arguments).
+#                                           No certificate or password is ever stored in a file. Without -Sign the files are unsigned (Windows warns: unknown publisher).
 # Output, in <Out>:
 #   ViceCity-<version>\                     the staged tree (what the zip and the installer hold)
 #   ViceCity-Portable-<version>.zip         unpack anywhere writable, double-click ViceCity.exe
@@ -14,7 +19,7 @@
 # The tree has the BUILT program (bin\vicecity.exe, the replacement shaders) and no source: launcher\install.ps1 and setup.ps1 see that
 # and skip the build tools. NOT in it: the game, DLSS and FidelityFX DLLs (the vendors' own; setup.ps1 says where to get them),
 # the Agility SDK (setup.ps1 fetches it), the author's config and saves, the old test builds, the source, chats.
-param([string]$Version = '', [switch]$Build, [switch]$SkipTests, [string]$Out = '')
+param([string]$Version = '', [switch]$Build, [switch]$SkipTests, [string]$Out = '', [switch]$Sign)
 $ErrorActionPreference = 'Stop'
 $tools = $PSScriptRoot
 $program = Split-Path -Parent $tools                 # Runtime
@@ -25,6 +30,22 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
 function Step([string]$s) { ''; "== $s" }
+# ---- code signing (only with -Sign) ----
+function Find-SignTool { $p = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1; if ($p) { $p.FullName } else { $null } }
+function Sign-Files([string[]]$Paths) {
+    if (-not $Sign) { return }
+    $st = Find-SignTool
+    if (-not $st) { throw 'signtool.exe not found (it comes with the Windows 10/11 SDK)' }
+    if (-not $env:VICECITY_SIGN_ARGS) { throw 'set VICECITY_SIGN_ARGS to the signtool arguments that pick your certificate (see the top of this script)' }
+    foreach ($p in $Paths) {
+        $a = @('sign') + ($env:VICECITY_SIGN_ARGS -split '\s+' | Where-Object { $_ }) + @($p)
+        & $st @a 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "signtool could not sign $p" }
+        $sig = Get-AuthenticodeSignature $p
+        if (-not $sig.SignerCertificate) { throw "$p has no signature after signing" }
+        '  signed ' + (Split-Path -Leaf $p) + ' by ' + $sig.SignerCertificate.Subject + ' (status: ' + $sig.Status + ')'
+    }
+}
 function Run-Tests {
     Step 'tests'
     Push-Location (Join-Path $program 'source')
@@ -111,6 +132,8 @@ $text = $files | Where-Object { $_.Extension -in '.ps1', '.txt', '.ini', '.cs', 
 $mine = @($text | Select-String -Pattern '[A-Za-z]:\\\\Users\\\\(?!Public\\\\|Default\\\\|%|<|username|YourName)[^\\\\\s]+\\\\', '[\w.+-]+@(gmail|outlook|hotmail|yahoo|proton)\.[a-z]+' -List)
 if ($mine.Count) { $mine | ForEach-Object { '  PERSONAL NAME in ' + $_.Path }; throw 'the staged tree holds a personal name' }
 
+if ($Sign) { Step 'sign the program files'; Sign-Files @((Join-Path $stage 'ViceCity.exe'), (Join-Path $stage 'Runtime\bin\vicecity.exe')) }
+
 Step 'portable zip'
 $zip = Join-Path $Out "ViceCity-Portable-$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -121,6 +144,7 @@ Step 'installer'
 $setupExe = Join-Path $Out "ViceCity-Setup-$Version.exe"
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tools 'build-installer-exe.ps1') -Zip $zip -Out $setupExe -Version $Version
 if (-not (Test-Path $setupExe)) { throw 'the installer was not built' }
+Sign-Files @($setupExe)
 "  $setupExe  ({0:N1} MB)" -f ((Get-Item $setupExe).Length / 1MB)
 
 Step 'Linux and Mac packages (experimental, untested on real PCs)'

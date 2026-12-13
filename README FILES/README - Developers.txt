@@ -40,6 +40,9 @@ The players' readme is "README - Players.txt" in this folder.
   ViceCity-Portable-<version>.zip and ViceCity-Setup-<version>.exe (installers\Setup.cs, C#, the zip embedded) and SHA256SUMS.txt into
   GitHub\Releases (stays on this PC; upload the files to the repository's Releases page by hand). Runtime\installers also holds the
   EXPERIMENTAL Linux (install.sh) and Mac (install.command) scripts: untested.
+  CODE SIGNING: make-release.ps1 -Sign signs the Windows files with signtool using YOUR certificate, named in the environment variable
+  VICECITY_SIGN_ARGS (for example: /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /sha1 <thumbprint>). The plumbing is tested with a
+  throw-away self-signed certificate; a certificate Windows trusts has to be bought or issued to the owner (nothing is stored in the repository).
 
 
 3. SIGNING IN TO GITHUB (once per PC)
