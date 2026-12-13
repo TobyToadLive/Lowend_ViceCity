@@ -98,7 +98,7 @@ function Get-VcReleaseStatus([string]$Workspace) {
 # -NoApply: stop after unpacking and return the staging folder (tests).
 function Install-VcReleaseUpdate([string]$Workspace, [switch]$NoApply) {
     $fail = { param($m) return @{ Ok = $false; Changed = @(); NeedsBuild = $false; Restart = $false; Message = "The update was not installed: $m" } }
-    if (Get-VcGameProcess) { return (& $fail 'the game is running. Close it first, then try again.') }
+    if (Get-VcGameProcess $Workspace) { return (& $fail 'the game is running. Close it first, then try again.') }
     $curV = ConvertTo-VcVersion (Get-VcInstalledVersion $Workspace)
     try { $best = Get-VcNewestRelease (Get-VcReleaseList) } catch { return (& $fail 'the Releases page could not be read.') }
     if (-not $best) { return @{ Ok = $true; Changed = @(); NeedsBuild = $false; Restart = $false; Message = 'Already up to date.' } }

@@ -1,4 +1,4 @@
-﻿# vc-config.ps1: reads and writes the one settings file of this PC, config\vicecity.ini. Dot-source it:  . "$PSScriptRoot\vc-config.ps1"
+# vc-config.ps1: reads and writes the one settings file of this PC, config\vicecity.ini. Dot-source it:  . "$PSScriptRoot\vc-config.ps1"
 #   Get-VcConfig                      all settings as a hashtable (defaults, then what config\vicecity.ini says)
 #   Set-VcConfigValue game_dir 'D:\G' change or add one line; other lines and comments stay
 #   Read-VcIni <file>                 any key = value file (presets use the same format)
@@ -76,9 +76,13 @@ function Get-VcMemory {
 # The GAME's processes: vicecity.exe (and -x, -diag) from a "bin" folder. NOT the launcher: ViceCity.exe in the install folder has the same
 # name once case is ignored (PowerShell's Get-Process and Windows do), so a plain Get-Process vicecity finds the launcher itself and the updater
 # took it for the running game. A process whose folder can not be read counts as the game (better to ask the user to close it than to overwrite it).
-function Get-VcGameProcess {
+function Get-VcGameProcess([string]$Root = '') {
     Get-Process vicecity, vicecity-x, vicecity-diag -ErrorAction SilentlyContinue | Where-Object {
         $p = $null; try { $p = $_.Path } catch { }
-        -not ($p -and ((Split-Path -Leaf (Split-Path -Parent $p)) -ine 'bin'))
+        if (-not $p) { return $true }
+        if ((Split-Path -Leaf (Split-Path -Parent $p)) -ine 'bin') { return $false }          # the launcher (ViceCity.exe), not the game
+        # -Root: only a game that runs from THIS install (another install's game does not block this install's update)
+        if ($Root) { return $p.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }
+        return $true
     }
 }

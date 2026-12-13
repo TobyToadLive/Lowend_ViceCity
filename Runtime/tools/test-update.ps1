@@ -126,6 +126,8 @@ try {
     $pg = Start-Process (Join-Path $fake 'Runtime\bin\vicecity.exe') -ArgumentList '-n', '40', '127.0.0.1' -PassThru -WindowStyle Hidden
     Start-Sleep 1
     Check 'the game process (vicecity.exe in bin) is found' (@(Get-VcGameProcess | Where-Object { $_.Id -eq $pg.Id }).Count) 1
+    Check 'a game from ANOTHER install folder does not count when a root is given' (@(Get-VcGameProcess (Join-Path $tmp 'elsewhere') | Where-Object { $_.Id -eq $pg.Id }).Count) 0
+    Check 'a game from THIS install folder counts when its root is given' (@(Get-VcGameProcess $fake | Where-Object { $_.Id -eq $pg.Id }).Count) 1
     Stop-Process -Id $pl.Id, $pg.Id -Force -ErrorAction SilentlyContinue
 } finally {
     if ($had) { $bak | Set-Content $ini -Encoding UTF8 } elseif (Test-Path $ini) { Remove-Item $ini }
