@@ -1080,7 +1080,8 @@ function Show-Page([int]$i) {
     $name = $script:pageNames[$i]
     $subtitle.Text = if ($name -eq 'Recording' -and $script:standalone) { 'Recording settings' } else { switch ($name) { 'Home' { '' } 'System' { 'Step 1 of 6: this PC' } 'Game' { 'Step 2 of 6: the game' } 'Graphics' { 'Step 3 of 6: graphics' } 'Saves' { 'Step 4 of 6: your saves (optional)' } 'Recording' { 'Step 5 of 6: recording' } 'Build' { 'Step 6 of 6: build' } 'Settings' { 'Settings' } 'Advanced' { 'Advanced settings' } } }
     $btnBack.Visible = ($name -notin 'Home', 'Settings'); $btnNext.Visible = ($name -notin 'Home', 'Settings', 'Advanced')
-    $btnGear.Visible = ($name -notin 'Settings', 'Advanced')
+    # The gear (Settings) belongs to the HOME screen only: in the setup sequence it would let a user jump out of it half way.
+    $btnGear.Visible = ($name -eq 'Home')
     $btnNext.Text = if ($name -eq 'Recording' -and $script:standalone) { 'Save' } elseif ($name -in 'Graphics', 'Recording') { 'Save and continue' } elseif ($name -eq 'Build') { 'Finish' } elseif ($name -eq 'Saves') { $(if ($script:savesDone) { 'Next' } else { 'Skip' }) } else { 'Next' }
     switch ($name) {
         'Home' { Load-Home }
@@ -1094,6 +1095,8 @@ function Show-Page([int]$i) {
         'Advanced' { Adv-Load }
     }
     if ($name -eq 'Home') { $btnGear.Size = New-Object Drawing.Size(46, 44); $btnGear.Location = New-Object Drawing.Point((20 + $btnHomePlay.Width + 12), (84 + $btnHomePlay.Top + 12)) } else { $btnGear.Size = New-Object Drawing.Size(46, 32); $btnGear.Location = New-Object Drawing.Point(20, 424) }
+    # (it was added after the page panels, so it sat BEHIND the Home panel and could not be seen or clicked on the real window)
+    if ($name -eq 'Home') { $btnGear.BringToFront() }
     Center-Stage; Update-Cover
 }
 function Go-Next {
@@ -1437,6 +1440,9 @@ if ($SelfTest) {
         Check 'Play runs play.ps1 for the picked profile' ($script:lastConsole -match 'play\.ps1' -and $script:lastConsole -match 'selftest profile')
         Check 'Main screen: the step buttons are gone' (-not $btnNext.Visible -and -not $btnBack.Visible)
         Check 'Gear button is a single symbol, right beside Play' ($btnGear.Text.Length -eq 1 -and $btnGear.Top -gt 300)
+    $gearOn = @(); foreach ($gn in 'System', 'Game', 'Graphics', 'Saves', 'Recording', 'Build') { Show-Page ([array]::IndexOf($script:pageNames, $gn)); if ($btnGear.Visible) { $gearOn += $gn } }; Show-Page 0
+    Check ('The gear is on no setup page (it would let a user leave the setup half way): ' + ($gearOn -join ',')) ($gearOn.Count -eq 0)
+    Check 'Home: the gear is visible and in front of the Home panel (clickable on the real window)' ($btnGear.Visible -and ($stage.Controls.GetChildIndex($btnGear) -lt $stage.Controls.GetChildIndex($panels['Home'])))
 
         # ---- the record toggle
         $chkRecord.Checked = $true
