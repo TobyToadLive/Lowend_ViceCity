@@ -14,7 +14,7 @@
 #   ViceCity-Portable-<version>.zip         unpack anywhere writable, double-click ViceCity.exe
 #   ViceCity-Setup-<version>.exe            the installer (it holds the same tree; see installer\Setup.cs)
 #   ViceCity-Linux-<version>.tar.gz         EXPERIMENTAL Linux package: install.sh + INSTALL.txt + the portable zip (Wine / Proton)
-#   ViceCity-Mac-<version>.zip              EXPERIMENTAL Mac package: install.command + INSTALL.txt + the portable zip (Game Porting Toolkit / CrossOver)
+#   (the Mac installer ViceCity-Mac-<version>.pkg is built on a GitHub Mac by .github/workflows/mac-pkg.yml from the portable zip on the release)
 #   SHA256SUMS.txt                          for the owner (NOT uploaded: GitHub records each file's SHA-256 itself and the launcher's updater uses that)
 # The tree has the BUILT program (bin\vicecity.exe, the replacement shaders) and no source: launcher\install.ps1 and setup.ps1 see that
 # and skip the build tools. NOT in it: the game, DLSS and FidelityFX DLLs (the vendors' own; setup.ps1 says where to get them),
@@ -187,21 +187,20 @@ $linuxExe = $null; $macExe = $null
 $inst = Join-Path $program 'installers'
 $linuxTxt = "ViceCity for Linux - EXPERIMENTAL, NOT TESTED on a real Linux PC yet.`nIt runs the Windows program through Wine or Proton (vkd3d-proton). Needs: unzip, Wine 9+ or umu-run (Proton-GE), a Vulkan driver with ray queries and mesh shaders, and YOUR OWN copy of the game.`n`n  1. Put this whole folder anywhere (use a path with plain ASCII letters).`n  2. bash install.sh        (it checks your PC and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.sh`n`nLicence: GPL-3.0-or-later.`n"
 $macTxt = "ViceCity for Mac - EXPERIMENTAL, NOT TESTED on a real Mac yet. Apple silicon only.`nIt runs the Windows program through Apple's Game Porting Toolkit or CrossOver. Needs Rosetta, one of those two, and YOUR OWN copy of the game.`n`n  1. Unzip this package anywhere.`n  2. In Terminal, in that folder: bash install.command   (it checks your Mac and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.command`n`nLicence: GPL-3.0-or-later.`n"
-foreach ($p in @(@('Linux', 'install.sh', $linuxTxt), @('Mac', 'install.command', $macTxt))) {
+foreach ($p in @(,@('Linux', 'install.sh', $linuxTxt))) {
     $d = Join-Path $pk $p[0]; New-Item -ItemType Directory -Force $d | Out-Null
     # (LF line endings: a script with CRLF does not run on Linux or macOS)
     [IO.File]::WriteAllText((Join-Path $d $p[1]), ((Get-Content (Join-Path $inst $p[1]) -Raw) -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
     [IO.File]::WriteAllText((Join-Path $d 'INSTALL.txt'), ($p[2] -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
     Copy-Item $zip $d -Force
 }
-$linuxExe = Join-Path $Out "ViceCity-Linux-$Version.tar.gz"; $macExe = Join-Path $Out "ViceCity-Mac-$Version.zip"
-foreach ($x in $linuxExe, $macExe) { if (Test-Path $x) { Remove-Item $x -Force } }
+$linuxExe = Join-Path $Out "ViceCity-Linux-$Version.tar.gz"
+if (Test-Path $linuxExe) { Remove-Item $linuxExe -Force }
 Push-Location (Join-Path $pk 'Linux'); tar -czf $linuxExe *; Pop-Location
-New-Zip (Join-Path $pk 'Mac') $macExe 3
 Remove-Item $pk -Recurse -Force
-foreach ($x in $linuxExe, $macExe) { "  $x  ({0:N1} MB)" -f ((Get-Item $x).Length / 1MB) }
+"  $linuxExe  ({0:N1} MB)" -f ((Get-Item $linuxExe).Length / 1MB)
 Step 'checksums'
-$sums = foreach ($f in $zip, $setupExe, $linuxExe, $macExe) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $f) }
+$sums = foreach ($f in $zip, $setupExe, $linuxExe) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $f) }
 Set-Content (Join-Path $Out 'SHA256SUMS.txt') $sums -Encoding ascii
 $sums
 ''
