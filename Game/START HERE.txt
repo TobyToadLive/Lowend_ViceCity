@@ -1,0 +1,26 @@
+﻿START HERE - what to do
+
+This folder is for YOUR copy of the game. It is empty in the repository on purpose: the game files are never part of it.
+
+1. Put your own copy of the game in this folder (game_scarlett_master.exe directly inside it).
+   Keeping the game somewhere else is fine too: pass  -GameDir "D:\path\to\your game"  to the setup in step 3.
+2. Install the tools once: Rust (https://rustup.rs) and the Windows 10/11 SDK (it provides dxc.exe, the shader compiler).
+3. Open PowerShell in  Runtime  and run:
+       powershell -ExecutionPolicy Bypass -File launcher\setup.ps1
+   It creates the folders the project needs, checks your tools, finds the game folder, downloads Microsoft's Agility SDK,
+   builds the program (bin\vicecity.exe), the replacement shaders and ViceCity.exe, and prints what is still missing.
+4. Copy the vendor DLLs it cannot fetch yourself:
+       Runtime\bin\dlss\  nvngx_dlss.dll, nvngx_dlssd.dll, nvngx_dlssg.dll   (NVIDIA DLSS SDK, NVIDIA cards only)
+       Runtime\bin\fsr\   amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll,
+                                                  amd_fidelityfx_framegeneration_dx12.dll   (AMD FidelityFX SDK)
+       Runtime\bin\       vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll
+5. Build the pipeline cache once, with no game running (10-30 minutes per graphics card):
+       powershell -ExecutionPolicy Bypass -File launcher\play.ps1 -Warmup
+6. Double-click  ViceCity.exe  (in the folder above this one). Pick a profile: Series S or X, your graphics card, and a
+   quality preset (Low for ~4 GB cards, Medium for 6-8 GB, High for 10 GB or more). ~ (under Esc) = settings screen, which pauses the game.
+
+Before every start the launcher checks that the game files are where the program expects them, and fixes the folder if not
+(moves misplaced files, replaces wrong-size files from a good copy, deletes unused files; rules at the top of
+Runtime\launcher\check-game.ps1).
+
+The full guide is in the folder README FILES (one level up): README - Players.txt.

@@ -1,0 +1,31 @@
+﻿name	status	taken	left	updated
+larpcity-upstream	reference	our base runtime; optimiser ports 1-3 (index-kind guard, rawBufferLoad width reuse, canonical_cmp); the 35 GB VirtualAlloc fact	HOIST and GUARDED passes (opt-in), the daily patches	2026-12-11
+darner	reference	low_commit idea -> memory preflight; AMD size-query fix already ours; perf flags already ours	own_lane check in size_view_handle; lowspec-audit.ps1 as installer report	2026-12-11
+JustCity	reference	Potato detail sets; title-streaming limits (ring, job caps, pool); stage-2 streaming judged already ours	F2 bottleneck display; shadow cascades (no key); 110 renamed knobs to judge when a measurement points at them	2026-12-11
+victory-rx580	reference	hardware-support list (who is refused) -> support preflight	mesh-shader emulation (24 files, ~81k lines, deferred)	2026-12-11
+awesome-gta6-reverse-engineering	reference	map of forks for AMD/Intel/Mac/Low preset	pull a fork when its topic comes up	2026-12-11
+larpcity-github-mirror	removed			2026-12-12
+larp-explore	removed			2026-12-12
+Larp Runtime	removed			2026-12-12
+LARP-no-rtx-v1.2	removed			2026-12-12
+AnyPS5	removed			2026-12-12
+SixNG	removed			2026-12-12
+GTA6-PC-Port-Archive	removed			2026-12-12
+dxvk	reference	n/a	graphics reference, read on demand	2026-12-11
+vkd3d-proton	reference	n/a	graphics reference, read on demand	2026-12-11
+xenia-canary	reference	n/a	graphics reference, read on demand	2026-12-11
+D3D12MemoryAllocator	reference	n/a	graphics reference, read on demand	2026-12-11
+DirectX-Specs	reference	n/a	graphics reference, read on demand	2026-12-11
+VIctory-Hydra	reference	CPU thread tiers and HDD/SSD game-drive detection -> launcher preflight (System page, setup step 5b); LOD offsets (already via JustCity)	Stage 21 claims (-48% shader compile, ~10 s warm boot, heap-twin ladder GPU_UPLOAD/NVAPI/L0, BCPack cache size, DSTORAGE HDD priority): read CHANGELOG/BENCHMARK_LOG to find the mechanisms; Auto-Tune worker-count tiers (not ported: unmeasured)	2026-12-11
+foxhound	reference	SSD requirement and free-space need (about 10 GB for caches) -> launcher free-space check; 52 GB RAM+pagefile figure noted (ours warns under 48)	docs/status.md measurements; the title-profile design (game-specific data kept outside the repo, launcher greys what needs it); THIRD_PARTY_NOTICES for credits	2026-12-11
+ProjectReCity	removed			2026-12-12
+gta6-pc-port-hub	removed			2026-12-12
+scarlett-xmem-explore	removed			2026-12-12
+gta6-mod-sdk	removed			2026-12-12
+bcpack-rs	removed			2026-12-12
+gta6master-vodka	reference	checked 12-12 with test-vodka-compare.ps1: its 407 pc-config keys are the TRAINER's own gameplay config (14 prefixes), 0 overlap with our 106 title settings.ini keys; no render code in the repo	native-handlers table (6819 natives incl. SET_ENTITY_LOD_DIST) and menu-feature-comparison.md for the F10 menu rework; read-only	2026-12-12
+rpf9-explorer	removed			2026-12-12
+forge9	removed			2026-12-12
+PercyStar	removed			2026-12-12
+GTA6-Decompiled-Scripts	removed			2026-12-12
+ttdpf-viewer	removed			2026-12-12

@@ -1,0 +1,55 @@
+[package]
+name = "vicecity"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vicecity-core.workspace = true
+vicecity-pe.workspace = true
+vicecity-loader.workspace = true
+vicecity-hle.workspace = true
+vicecity-shader = { workspace = true, features = ["host"] }
+vicecity-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+vicecity-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+vicecity-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "vicecity-core/diagnostics",
+    "vicecity-gpu/diagnostics",
+    "vicecity-hle/diagnostics",
+    "vicecity-loader/diagnostics",
+    "vicecity-shader/diagnostics",
+]
+# A Tracy profiler client (`vicecity-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["vicecity-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`vicecity-gpu` `aftermath.rs`, `VICECITY_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["vicecity-hle/aftermath"]
+# 8 subrender threads (THIN=0) for parallel command recording.
+# Requires: Enhanced Barriers + Multi-Queue.
+subrender = ["vicecity-gpu/subrender"]
+# Hardware Ray Tracing (DXR 1.1) with RayQuery, BLAS/TLAS, lazy RT PSO.
+# Requires: Enhanced Barriers + Multi-Queue + DXR 1.1 GPU.
+hwrt = ["vicecity-gpu/hwrt", "vicecity-hle/hwrt"]
+
+[lints]
+workspace = true

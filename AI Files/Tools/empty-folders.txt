@@ -1,0 +1,20 @@
+# Folders that must exist on every PC (paths from the workspace root). Git does not keep empty folders and the project
+# has no .gitkeep files: launcher\setup.ps1 and AI Files\Tools\push-project.ps1 create whatever is missing from this list.
+# Their contents are never pushed (see ignore-rules.txt).
+Game
+AI Files
+AI Files\MARKDOWNS
+AI Files\Skills
+AI Files\MCP
+AI Files\Tools
+AI Files\Research
+Tests\AI\Logs_Notes
+Tests\AI\Recordings_Photos
+Tests\User\Logs_Notes
+Tests\User\Recordings_Photos
+Runtime\bin
+Runtime\Data
+Runtime\logs
+GitHub\Repos
+Game\Caches
+Game\Player Data

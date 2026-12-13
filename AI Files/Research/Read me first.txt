@@ -1,0 +1,23 @@
+RESEARCH
+Only on this PC until the final GitHub step (it travels in the AI Files backup).
+The notes the AI tools use to read other people's projects. The projects themselves are in <workspace>\GitHub\Repos.
+The scripts that work on these notes are in <workspace>\AI Files\Tools.
+
+  Repo lists\   repos.txt (every project in GitHub\Repos and why), repo-status.txt (the migration ledger: what was taken, what is left,
+                whether it may be removed: pending, reference, used-up, dropped, removed), removed.txt (what was deleted), updates.txt (daily refresh log).
+  Patches\      One folder per day with the new upstream patches, patches.txt (each waiting for a keep or remove decision), patch-watch-last.txt.
+  Saved web pages\  Text of saved pages, searchable offline; websites.txt (in this folder) says what each is and why.
+  Game manifest\    Names, sizes and dates of the game files (no content).
+
+COMMON JOBS  (PowerShell, run from anywhere; the scripts find the workspace themselves; they are in AI Files\Tools)
+  Download a repo:   Tools\pull-repo.ps1 -Url <address> -Group "<folder name>" -Why "what to learn"
+  Refresh all repos: Tools\pull-repo.ps1 -UpdateAll
+  Migration ledger:  Tools\pull-repo.ps1 -Status
+  Save a web page:   Tools\index-site.ps1 -Add <address> -Note "why" -Save
+  Search saved text: Tools\index-site.ps1 -Find <word>
+  Push to GitHub:    Tools\push-project.ps1 -Push "what improved"      (-Check only tests it)
+  Signed in to GitHub?  Tools\check-git-login.ps1   (0 = yes; 2 = no: ask the user to sign in on their screen; never loop)
+
+RULES
+  Repos are for reading. Never edit them. No game files in any repo.
+  Tools that are illegal or only crack or leak game content are never kept here.

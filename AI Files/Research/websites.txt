@@ -1,0 +1,18 @@
+﻿date	url	status	saved	note
+2026-12-11 18:32	https://larpcity.xyz/wiki/downloads.html	ok	larpcity-xyz-wiki-downloads-html.txt	LarpCity wiki: downloads, versions, known issues
+2026-12-11 18:32	https://git.larpcity.xyz/larpcity/larp/releases	ok	git-larpcity-xyz-larpcity-larp-releases.txt	LarpCity releases: check daily for fixes that match our problems
+2026-12-11 18:32	https://github.com/larpcity/larp	ok	github-com-larpcity-larp.txt	LarpCity GitHub mirror (fallback for the official host)
+2026-12-11 18:32	https://learn.microsoft.com/en-us/windows/win32/direct3d12/directx-12-programming-guide	ok	learn-microsoft-com-en-us-windows-win32-direct3d12-directx-12-programming-guide.txt	Microsoft D3D12 programming guide (root of all D3D12 reference pages)
+2026-12-11 18:32	https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12	ok	learn-microsoft-com-en-us-windows-win32-direct3d12-using-resource-barriers-to-synchronize-.txt	Resource barriers: batching and split barriers
+2026-12-11 18:32	https://developer.nvidia.com/blog/advanced-api-performance-barriers/	ok	developer-nvidia-com-blog-advanced-api-performance-barriers.txt	NVIDIA advanced API performance: barriers
+2026-12-11 18:32	https://developer.nvidia.com/blog/advanced-api-performance-descriptors/	ok	developer-nvidia-com-blog-advanced-api-performance-descriptors.txt	NVIDIA advanced API performance: descriptors
+2026-12-11 18:32	https://developer.nvidia.com/blog/advanced-api-performance-memory-and-resources/	ok	developer-nvidia-com-blog-advanced-api-performance-memory-and-resources.txt	NVIDIA advanced API performance: memory and resources
+2026-12-11 18:32	https://gpuopen.com/learn/rdna-performance-guide/	ok	gpuopen-com-learn-rdna-performance-guide.txt	AMD RDNA performance guide (cards other than the two we have)
+2026-12-11 18:32	https://github.com/microsoft/DirectXShaderCompiler/wiki	ok	github-com-microsoft-DirectXShaderCompiler-wiki.txt	DXC wiki: shader compiler options and DXIL reference
+2026-12-11 18:32	https://developer.nvidia.com/blog/advanced-api-performance-command-buffers/	ok	developer-nvidia-com-blog-advanced-api-performance-command-buffers.txt	NVIDIA: command lists - 5-10 ExecuteCommandLists per frame, OS needs 50-80 us between submits (our R1 gaps)
+2026-12-11 18:32	https://developer.nvidia.com/blog/advanced-api-performance-synchronization/	ok	developer-nvidia-com-blog-advanced-api-performance-synchronization.txt	NVIDIA: fences/semaphores, async tasks under 0.2 ms do not pay (R1, R2)
+2026-12-11 18:33	https://developer.nvidia.com/blog/advanced-api-performance-async-compute-and-overlap	ok	developer-nvidia-com-blog-advanced-api-performance-async-compute-and-overlap.txt	NVIDIA: async compute overlap rules, WFI sources (R2, R5)
+2026-12-11 18:33	https://developer.nvidia.com/blog/advanced-api-performance-async-copy/	ok	developer-nvidia-com-blog-advanced-api-performance-async-copy.txt	NVIDIA: async copy queue rules (our texture upload waits, R1/R3)
+2026-12-11 18:33	https://developer.nvidia.com/blog/advanced-api-performance-cpus/	ok	developer-nvidia-com-blog-advanced-api-performance-cpus.txt	NVIDIA: CPU side - record on workers, submit on its own thread (R8)
+2026-12-11 18:55	https://github.com/dliedke/gta6master-vodka/releases	ok	github-com-dliedke-gta6master-vodka-releases.txt	Releases of gta6master-vodka (user-added): check for new versions and release notes
+2026-12-11 18:56	https://github.com/larpcity/larp/releases	ok	github-com-larpcity-larp-releases.txt	LarpCity GitHub releases (mirror)

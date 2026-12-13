@@ -1,0 +1,11 @@
+{
+  "_note": "OPTIONAL. The development loop needs NO MCP server: it uses the AI tool's own shell, file read/edit/write, grep/glob and web fetch/search. Use this only if your AI tool lacks web fetch (the research step needs it). Needs uv: winget install astral-sh.uv. No secrets belong in this file.",
+  "claude_code": {
+    "_how": "run once:  claude mcp add fetch -- uvx mcp-server-fetch      (or put this block in the project's .mcp.json)",
+    "mcpServers": { "fetch": { "command": "uvx", "args": ["mcp-server-fetch"] } }
+  },
+  "opencode": {
+    "_how": "put this block in ~/.config/opencode/opencode.json (or the project's opencode.json)",
+    "mcp": { "fetch": { "type": "local", "command": ["uvx", "mcp-server-fetch"], "enabled": true } }
+  }
+}

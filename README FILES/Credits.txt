@@ -1,0 +1,24 @@
+VICECITY - credits
+==================
+
+Base
+ - LarpCity runtime ("larp", https://git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later. ViceCity is built on it; its LICENSE
+   (Runtime\source\LICENSE, and LICENSE at the root of this repository) and this credit must stay.
+
+Ideas and reference code studied (read, and in places ported by hand; each project's own licence applies)
+ - JustCity / ReVIctory: texture-streaming limits and the low-detail "Potato" set.
+ - VIctory-Hydra: CPU tiers and drive-type ideas of its Auto-Tune.
+ - darner (Xbox Series port): the low commit-memory warning.
+ - foxhound: SSD and free-space needs.
+ - victory-rx580: hardware-support list.
+ - gta6master-vodka: knowledge of the title's own functions (read only).
+ - awesome-gta6-reverse-engineering: the map of related projects.
+ - vkd3d-proton, DXVK, xenia-canary, D3D12MemoryAllocator, DirectX-Specs: D3D12 translation and memory references.
+
+Third-party components used at run time
+ - Microsoft Agility SDK, NVIDIA DLSS SDK and AMD FidelityFX SDK (the setup fetches them from their publishers' public
+   repositories and keeps them only if the publisher's signature is valid), Microsoft Visual C++ runtime, ffmpeg (recording).
+
+Repository owner: TobyToadLive (GitHub).
+
+The game itself belongs to its owner. This project contains no game files and no Rockstar logos, fonts or artwork.

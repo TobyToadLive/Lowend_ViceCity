@@ -1,0 +1,74 @@
+# ViceCity: what git does NOT track. This is the ONLY ignore file of the project (there is no .gitignore anywhere).
+# Git reads it through the setting  core.excludesFile  which launcher\setup.ps1 and AI Files\Tools\push-project.ps1 point here.
+# Paths start with / = relative to the workspace root (the folder that holds ViceCity.exe).
+
+# ---- workspace folders: Game and Tests are in the repo with ONE readable text file each; AI Files (local history only until the final step) and GitHub (local
+# ---- tooling and research, backed up inside AI Files) are not in the repo at all. setup.ps1 makes every folder.
+# ---- but what is inside stays on this PC (AI Files has its own local git history, no remote)
+/Game/*
+!/Game/START HERE.txt
+/Tests/*
+!/Tests/About the test folders.txt
+# AI Files ships in part (user, 13 Dec 2026): MARKDOWNS (the three core MDs), MCP (the optional template), our own Skills, Tools, and the lists in Research. NEVER: its nested .git,
+# synced copies of other tools' skills, the chat-backup skill, saved third-party pages, downloaded patches, the game manifest, the owner's own backup scripts.
+# (The allow-list lines for the .md files come LAST in this file, after the *.md rules.)
+/AI Files/*
+!/AI Files/MARKDOWNS/
+!/AI Files/MCP/
+!/AI Files/Skills/
+!/AI Files/Tools/
+!/AI Files/Research/
+/AI Files/.git/
+/AI Files/Skills/synced/
+/AI Files/Skills/vicecity-chat-backup/
+/AI Files/Research/Saved web pages/
+/AI Files/Research/Patches/
+/AI Files/Research/Game manifest/
+/AI Files/Tools/backup-ai-files.ps1
+/AI Files/Tools/backup-to-f.ps1
+/AI Files/Tools/restore-on-linux.sh
+/GitHub/
+
+# ---- program folder: local, built, or per-PC
+/Runtime/source/target/
+/Runtime/bin/
+/Runtime/Data/
+/Runtime/logs/
+/Runtime/Icons/
+/Runtime/config/vicecity.ini
+/Runtime/tools/work/
+/Runtime/tools/psoharness/target/
+Cargo.lock
+
+# ---- never pushed anywhere in the tree: markdown, AI-tool folders, chat logs, recordings, editor and OS litter
+*.md
+*.mdx
+*.markdown
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.kilo/
+.claude/
+.agents/
+.opencode/
+.cursor/
+.aider*
+.continue/
+.windsurf/
+.codex/
+*chat*.txt
+*chat*.json
+*transcript*
+*conversation*
+*.mkv
+*.rs.bak
+*.swp
+*~
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# ---- the allow-list for the shipped .md files (must stay LAST: a later rule wins)
+!/AI Files/MARKDOWNS/*.md
+!/AI Files/Skills/*/SKILL.md

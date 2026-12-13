@@ -1,0 +1,5 @@
+Test runs write their notes, logs and recordings here (never pushed):
+  AI\Logs_Notes  AI\Recordings_Photos      written by Runtime\tools\run-test.ps1
+  User\Logs_Notes  User\Recordings_Photos  your own tests and the recordings the launcher makes for you (Recording page of the launcher)
+launcher\setup.ps1 creates these folders.
+The readmes (players, developers, credits) are in the folder README FILES at the workspace root; this file and Game\START HERE.txt are the only text files of these two folders in the repository.

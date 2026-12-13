@@ -1,0 +1,15 @@
+[package]
+name = "psoharness"
+version = "0.1.0"
+edition = "2024"
+
+# Builds dumped compute pipelines (<name>.rs root signature + <name>.dxil) on a chosen card.
+[dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[workspace]

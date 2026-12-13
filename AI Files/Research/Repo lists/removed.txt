@@ -1,0 +1,17 @@
+﻿2026-12-12 02:18	GTA6-Decompiled-Scripts	174 MB	was dropped	remote: True
+2026-12-12 02:18	larpcity-github-mirror	97 MB	was dropped	remote: True
+2026-12-12 02:18	larp-explore	101 MB	was dropped	remote: True
+2026-12-12 02:19	AnyPS5	602 MB	was dropped	remote: True
+2026-12-12 02:19	SixNG	29 MB	was dropped	remote: True
+2026-12-12 02:19	GTA6-PC-Port-Archive	13717 MB	was dropped	remote: True
+2026-12-12 02:19	ProjectReCity	15 MB	was dropped	remote: True
+2026-12-12 02:19	gta6-pc-port-hub	0 MB	was dropped	remote: True
+2026-12-12 02:19	scarlett-xmem-explore	1 MB	was dropped	remote: True
+2026-12-12 02:19	gta6-mod-sdk	1 MB	was dropped	remote: True
+2026-12-12 02:19	bcpack-rs	2 MB	was dropped	remote: True
+2026-12-12 02:19	rpf9-explorer	5 MB	was dropped	remote: True
+2026-12-12 02:19	forge9	7 MB	was dropped	remote: True
+2026-12-12 02:19	PercyStar	56 MB	was dropped	remote: True
+2026-12-12 02:19	ttdpf-viewer	4 MB	was dropped	remote: True
+2026-12-12 23:16	Larp Runtime	5074 MB	was used-up	remote: False
+2026-12-12 23:16	LARP-no-rtx-v1.2	113 MB	was used-up	remote: False
