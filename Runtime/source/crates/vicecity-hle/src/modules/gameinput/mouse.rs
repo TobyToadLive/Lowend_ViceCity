@@ -1474,6 +1474,7 @@ pub(crate) fn set_slot(
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &text);
         mark_custom(s);
     })?;
+    custom_sync();
     Ok((text, path))
 }
 
@@ -1490,6 +1491,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
         mark_custom(s);
     })
+    .inspect(|_| custom_sync())
 }
 
 /// The key text of a control as the F10 Controls tab has it now, for the
@@ -1955,6 +1957,155 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     })
 }
 
+// ---------------------------------------------------------------- named custom profiles
+//
+// Classic and Modern are fixed. Custom is a list of named key layouts (like the launcher's profiles): each is a file in
+// `controls-profiles\` beside `controls.ini` holding the binding lines; the active one is named by `custom_profile` in
+// `controls.ini`, whose binding lines are always its copy (what the game reads).
+
+fn custom_dir() -> PathBuf {
+    controls_path().with_file_name("controls-profiles")
+}
+
+fn custom_file(name: &str) -> PathBuf {
+    custom_dir().join(format!("{name}.ini"))
+}
+
+/// The custom profiles' names, in order (Custom 2 before Custom 10).
+pub(crate) fn custom_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(custom_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.extension().is_some_and(|x| x == "ini"))
+                .then(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .flatten()
+        })
+        .collect();
+    let key = |n: &String| {
+        let digits: String = n.chars().filter(char::is_ascii_digit).collect();
+        (
+            n.len() - digits.len(),
+            digits.parse::<u32>().unwrap_or(0),
+            n.clone(),
+        )
+    };
+    names.sort_by_key(key);
+    names
+}
+
+/// The active custom profile's name, if any.
+pub(crate) fn custom_active() -> Option<String> {
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get("custom_profile")
+        .filter(|n| !n.is_empty())
+        .cloned()
+}
+
+/// The binding lines of the current entries.
+fn binding_lines(entries: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&&str> = Vec::new();
+    let names = binding_key_names();
+    keys.extend(names.iter());
+    let mut out = String::new();
+    for k in keys {
+        if let Some(v) = entries.get(*k) {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+    }
+    out
+}
+
+/// The active custom profile's file is made to say what `controls.ini` says now (a new one, "Custom N", if no custom profile is active).
+fn custom_sync() {
+    let (entries, profile) = {
+        let g = store().lock().unwrap_or_else(|e| e.into_inner());
+        (g.entries.clone(), g.profile)
+    };
+    if profile != Profile::Custom {
+        return;
+    }
+    let name = match entries.get("custom_profile").filter(|n| !n.is_empty()) {
+        Some(n) => n.clone(),
+        None => {
+            let names = custom_names();
+            let Some(n) = (1..)
+                .map(|i| format!("Custom {i}"))
+                .find(|n| !names.contains(n))
+            else {
+                return;
+            };
+            let _ = mutate_and_save(|s| {
+                s.entries.insert("custom_profile".to_owned(), n.clone());
+                s.raw_text = upsert_ini_key(&s.raw_text, "custom_profile", &[], &n);
+            });
+            n
+        }
+    };
+    let _ = std::fs::create_dir_all(custom_dir());
+    let _ = std::fs::write(custom_file(&name), binding_lines(&entries));
+}
+
+/// A new custom profile with the keys as they are now; it becomes the active one.
+pub(crate) fn custom_create() -> Result<String, String> {
+    let names = custom_names();
+    let name = (1..)
+        .map(|i| format!("Custom {i}"))
+        .find(|n| !names.contains(n))
+        .ok_or("no free name")?;
+    let lines = {
+        let g = store().lock().unwrap_or_else(|e| e.into_inner());
+        binding_lines(&g.entries)
+    };
+    std::fs::create_dir_all(custom_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(custom_file(&name), lines).map_err(|e| e.to_string())?;
+    custom_select(&name)?;
+    Ok(name)
+}
+
+/// Makes the named custom profile the active layout.
+pub(crate) fn custom_select(name: &str) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string(custom_file(name)).map_err(|e| e.to_string())?;
+    let wanted = parse_ini_text(&text);
+    let names = binding_key_names();
+    mutate_and_save(|s| {
+        s.raw_text = remove_ini_keys(&s.raw_text, &names);
+        s.entries.retain(|k, _| !names.contains(&k.as_str()));
+        for (k, v) in &wanted {
+            if names.contains(&k.as_str()) {
+                s.entries.insert(k.clone(), v.clone());
+                s.raw_text = upsert_ini_key(&s.raw_text, k, &[], v);
+            }
+        }
+        s.entries
+            .insert("custom_profile".to_owned(), name.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "custom_profile", &[], name);
+        set_profile_entry(s, Profile::Custom);
+    })
+}
+
+/// Deletes a custom profile; if it was the active one the next takes its place (the Classic layout when none is left).
+pub(crate) fn custom_delete(name: &str) -> Result<PathBuf, String> {
+    let _ = std::fs::remove_file(custom_file(name));
+    if custom_active().as_deref() != Some(name) {
+        return Ok(controls_path());
+    }
+    match custom_names().first() {
+        Some(next) => custom_select(&next.clone()),
+        None => {
+            let done = mutate_and_save(|s| {
+                s.entries.remove("custom_profile");
+                s.raw_text = remove_ini_keys(&s.raw_text, &["custom_profile"]);
+            });
+            done.and_then(|_| set_profile(Profile::Classic))
+        }
+    }
+}
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for vicecity (editable live via F10 -> Controls)".to_owned(),

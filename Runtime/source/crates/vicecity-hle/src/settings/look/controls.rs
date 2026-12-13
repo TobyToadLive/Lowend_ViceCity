@@ -13,6 +13,8 @@ const ROW_DRIVE: usize = 1003;
 pub(super) const ROW_SENS: usize = 1004;
 const ROW_RESET: usize = 1005;
 const ROW_SCROLL: usize = 1006;
+/// The custom profiles' own buttons: 0 previous, 1 next, 2 new, 3 delete.
+const ROW_CUSTOM: usize = 1007;
 /// A key button of the keyboard view: `ROW_BIND + the action's place`, the value the key's slot.
 pub(super) const ROW_BIND: usize = 2000;
 /// A "Change" button of the gamepad view: `ROW_CARD + the card's place`.
@@ -54,11 +56,12 @@ const CARDS: &[(&str, &str, &str)] = &[
     ("aim_key", "LT", "Aim"),
     ("weapon_wheel", "LB", "Weapon wheel"),
     ("", "L", "Move"),
-    ("crouch", "L3", "Sprint"),
+    ("crouch", "L3", "Sprint (click)"),
     ("view", "VW", "Map / view"),
     ("dpad_up", "D+", "D-pad up"),
     ("dpad_left", "D+", "D-pad left"),
     ("dpad_down", "D+", "D-pad down"),
+    ("dpad_right", "D+", "D-pad right"),
     ("shoot_key", "RT", "Shoot"),
     ("cover", "RB", "Take cover"),
     ("enter_vehicle", "Y", "Interact / enter"),
@@ -66,7 +69,8 @@ const CARDS: &[(&str, &str, &str)] = &[
     ("sprint", "A", "Jump"),
     ("jump", "X", "Melee"),
     ("menu", "M", "Pause menu"),
-    ("look_behind", "R", "Look behind"),
+    ("", "R", "Look (stick)"),
+    ("look_behind", "R3", "Look behind"),
 ];
 
 #[derive(Clone)]
@@ -98,6 +102,10 @@ pub(super) struct Controls {
     waiting: Option<(usize, usize)>,
     /// The sensitivity's place among its steps, how many steps, and its value as text.
     sens: (usize, usize, String),
+    /// The custom profiles' names and the active one's place (Custom shows them); Classic and Modern are fixed.
+    custom: Vec<String>,
+    custom_at: Option<usize>,
+    locked: bool,
     invert_y: bool,
     drive: bool,
     note: String,
@@ -156,7 +164,9 @@ pub(super) fn view(s: &State) -> Controls {
             badge,
             name,
             changes: !key.is_empty(),
-            key: if key.is_empty() {
+            key: if key.is_empty() && badge == "R" {
+                "Mouse".to_owned()
+            } else if key.is_empty() {
                 ["move_up", "move_left", "move_down", "move_right"]
                     .iter()
                     .filter_map(|k| mouse::binding_names(k).first().cloned())
@@ -193,6 +203,10 @@ pub(super) fn view(s: &State) -> Controls {
             menu::SENS_STEPS.len(),
             format!("{:.2}", mouse::look_sensitivity()),
         ),
+        custom: mouse::custom_names(),
+        custom_at: mouse::custom_active()
+            .and_then(|a| mouse::custom_names().iter().position(|n| *n == a)),
+        locked: mouse::profile() != mouse::Profile::Custom,
         invert_y: mouse::look_invert_y(),
         drive: mouse::keyboard_driving_wanted(),
         note: s.menu.note.clone().unwrap_or_default(),
@@ -214,6 +228,19 @@ fn say(s: &mut State, done: Result<std::path::PathBuf, String>, what: &str) {
     });
 }
 
+/// Whether the layout is a fixed one (Classic, Modern): says so, and the keys are not changed.
+fn locked_say(s: &mut State) -> bool {
+    let p = mouse::profile();
+    if p == mouse::Profile::Custom {
+        return false;
+    }
+    s.menu.note = Some(format!(
+        "{} is a fixed layout. Choose Custom to make your own.",
+        short(p)
+    ));
+    true
+}
+
 /// A press on one of the tab's own places.
 pub(super) fn click(s: &mut State, row: usize, k: usize) {
     match row {
@@ -224,8 +251,50 @@ pub(super) fn click(s: &mut State, row: usize, k: usize) {
         }
         ROW_PROFILE => {
             if let Some(&p) = mouse::Profile::ALL.get(k) {
-                let done = mouse::set_profile(p);
-                say(s, done, &format!("Profile {}", short(p)));
+                if p == mouse::Profile::Custom {
+                    let names = mouse::custom_names();
+                    let pick = mouse::custom_active()
+                        .filter(|a| names.contains(a))
+                        .or_else(|| names.first().cloned());
+                    let done = match pick {
+                        Some(n) => mouse::custom_select(&n),
+                        None => mouse::custom_create().map(|_| mouse::controls_path()),
+                    };
+                    say(s, done, "Profile Custom");
+                } else {
+                    let done = mouse::set_profile(p);
+                    say(s, done, &format!("Profile {} (a fixed layout)", short(p)));
+                }
+            }
+        }
+        ROW_CUSTOM => {
+            let names = mouse::custom_names();
+            let at = mouse::custom_active()
+                .and_then(|a| names.iter().position(|n| *n == a))
+                .unwrap_or(0);
+            match k {
+                0 | 1 if !names.is_empty() => {
+                    let to = if k == 0 {
+                        (at + names.len() - 1) % names.len()
+                    } else {
+                        (at + 1) % names.len()
+                    };
+                    let done = mouse::custom_select(&names[to]);
+                    say(s, done, &format!("Custom profile {}", names[to]));
+                }
+                2 => {
+                    let made = mouse::custom_create();
+                    let text = made
+                        .as_ref()
+                        .map_or_else(|e| e.clone(), |n| format!("New custom profile {n}"));
+                    s.menu.note = Some(text);
+                }
+                3 if !names.is_empty() => {
+                    let name = names[at].clone();
+                    let done = mouse::custom_delete(&name);
+                    say(s, done, &format!("Custom profile {name} deleted"));
+                }
+                _ => {}
             }
         }
         ROW_INVERT => {
@@ -249,6 +318,9 @@ pub(super) fn click(s: &mut State, row: usize, k: usize) {
             let j = r - ROW_BIND;
             s.menu.look.bind = j;
             s.menu.look.slot = k;
+            if locked_say(s) {
+                return;
+            }
             if let Some(c) = control_of(false, j) {
                 menu::start_rebind(s, c, k);
             }
@@ -256,6 +328,9 @@ pub(super) fn click(s: &mut State, row: usize, k: usize) {
         r if r >= ROW_CARD => {
             let j = r - ROW_CARD;
             s.menu.look.bind = j;
+            if locked_say(s) {
+                return;
+            }
             if let Some(c) = control_of(true, j) {
                 menu::start_rebind(s, c, 0);
             }
@@ -304,11 +379,17 @@ pub(super) fn act(s: &mut State, act: u32, tab: usize, tabs: usize) {
         s.menu.look.top = 0;
     } else if act & CONFIRM != 0 {
         let slot = if pad { 0 } else { s.menu.look.slot };
+        if locked_say(s) {
+            return;
+        }
         if let Some(c) = control_of(pad, cur) {
             menu::start_rebind(s, c, slot);
         }
     } else if act & RESET != 0 {
         let slot = if pad { 0 } else { s.menu.look.slot };
+        if locked_say(s) {
+            return;
+        }
         if let Some(c) = control_of(pad, cur) {
             let done = mouse::set_slot(mouse::CONTROLS[c].key, slot, None).map(|x| x.1);
             say(
@@ -368,21 +449,45 @@ pub(super) fn paint(
         false,
         None,
     );
-    if !ctl.pad {
-        c.text(geo.x(712.0), mid, "Profile", body, DIM);
-        let _ = segments(
-            c,
-            geo,
-            hits,
-            ROW_PROFILE,
-            geo.x(790.0),
-            mid,
-            geo.s(420.0),
-            &ctl.profiles,
-            ctl.profile,
-            false,
-            None,
-        );
+    c.text(geo.x(690.0), mid, "Profile", body, DIM);
+    let _ = segments(
+        c,
+        geo,
+        hits,
+        ROW_PROFILE,
+        geo.x(762.0),
+        mid,
+        geo.s(370.0),
+        &ctl.profiles,
+        ctl.profile,
+        false,
+        None,
+    );
+    if !ctl.locked {
+        // The custom profiles: previous, the active one's name, next, New, Delete.
+        let btn = |c: &mut Canvas,
+                   hits: &mut Vec<((f32, f32, f32, f32), Hit)>,
+                   x0: f32,
+                   x1: f32,
+                   text: &str,
+                   k: usize| {
+            let r = (geo.x(x0), mid - geo.s(20.0), geo.x(x1), mid + geo.s(20.0));
+            c.rrect(r, geo.s(20.0), CARD, 1.0);
+            c.rring(r, geo.s(20.0), line_t, EDGE, 1.0);
+            c.text_centred(r.0, r.2, mid, text, small, TEXT);
+            hits.push((r, Hit::Value(ROW_CUSTOM, k)));
+        };
+        btn(c, hits, 1150.0, 1182.0, "\u{25C0}", 0);
+        let name = ctl
+            .custom_at
+            .and_then(|i| ctl.custom.get(i))
+            .cloned()
+            .unwrap_or_else(|| "-".to_owned());
+        let shown = c.fitted(&name, small, geo.s(110.0));
+        c.text_centred(geo.x(1186.0), geo.x(1316.0), mid, &shown, small, YELLOW);
+        btn(c, hits, 1320.0, 1352.0, "\u{25B6}", 1);
+        btn(c, hits, 1362.0, 1432.0, "New", 2);
+        btn(c, hits, 1440.0, 1530.0, "Delete", 3);
     }
     let reset = (
         geo.x(1560.0),
@@ -475,7 +580,14 @@ fn paint_keys(
                 c.rrect(r, geo.s(18.0), PANEL, 1.0);
                 let on = here && ctl.slot == slot;
                 c.rring(r, geo.s(18.0), line_t, if on { YELLOW } else { EDGE }, 1.0);
-                c.text_centred(r.0, r.2, mid, &row.keys[slot], body, TEXT);
+                c.text_centred(
+                    r.0,
+                    r.2,
+                    mid,
+                    &row.keys[slot],
+                    body,
+                    if ctl.locked { DIM } else { TEXT },
+                );
             }
             hits.push((r, Hit::Value(ROW_BIND + j, slot)));
         }
@@ -602,9 +714,62 @@ fn paint_pad(
     let bold = (HEAD_FACE, geo.px(17.0), 700);
     let wire: Rgb = (110, 110, 110);
 
-    // The pad, drawn in the middle.
-    let body_box = (geo.x(660.0), geo.y(410.0), geo.x(1260.0), geo.y(740.0));
-    c.rring(body_box, geo.s(150.0), line_t * 1.4, (190, 190, 190), 0.9);
+    // The pad, drawn in the middle: an Xbox controller's outline (body, grips), the triggers and bumpers, the sticks, the D-pad, the face buttons.
+    let pale: Rgb = (190, 190, 190);
+    // One half of the outline, from the top middle round the grip to the bottom middle (left side); the right side is its mirror.
+    let bez = |p: [(f32, f32); 4]| -> Vec<(f32, f32)> {
+        (0..=20)
+            .map(|i| {
+                let t = i as f32 / 20.0;
+                let u = 1.0 - t;
+                let x = u * u * u * p[0].0
+                    + 3.0 * u * u * t * p[1].0
+                    + 3.0 * u * t * t * p[2].0
+                    + t * t * t * p[3].0;
+                let y = u * u * u * p[0].1
+                    + 3.0 * u * u * t * p[1].1
+                    + 3.0 * u * t * t * p[2].1
+                    + t * t * t * p[3].1;
+                (x, y)
+            })
+            .collect()
+    };
+    let mut half: Vec<(f32, f32)> = vec![(960.0, 410.0), (760.0, 412.0)];
+    half.extend(bez([
+        (760.0, 412.0),
+        (700.0, 414.0),
+        (672.0, 440.0),
+        (662.0, 500.0),
+    ]));
+    half.extend(bez([
+        (662.0, 500.0),
+        (648.0, 590.0),
+        (630.0, 690.0),
+        (656.0, 728.0),
+    ]));
+    half.extend(bez([
+        (656.0, 728.0),
+        (684.0, 764.0),
+        (748.0, 752.0),
+        (780.0, 708.0),
+    ]));
+    half.extend(bez([
+        (780.0, 708.0),
+        (812.0, 662.0),
+        (832.0, 616.0),
+        (890.0, 610.0),
+    ]));
+    half.push((960.0, 610.0));
+    let mut outline: Vec<(f32, f32)> = half.clone();
+    outline.extend(half.iter().rev().map(|&(x, y)| (1920.0 - x, y)));
+    for w in outline.windows(2) {
+        c.line(
+            (geo.x(w[0].0), geo.y(w[0].1)),
+            (geo.x(w[1].0), geo.y(w[1].1)),
+            line_t * 1.4,
+            pale,
+        );
+    }
     for r in [
         (724.0, 331.0, 840.0, 366.0),
         (701.0, 380.0, 851.0, 408.0),
@@ -615,32 +780,26 @@ fn paint_pad(
             (geo.x(r.0), geo.y(r.1), geo.x(r.2), geo.y(r.3)),
             geo.s(15.0),
             line_t * 1.3,
-            (190, 190, 190),
+            pale,
             0.9,
         );
     }
     for (cx, cy) in [(840.0, 505.0), (1032.0, 597.0)] {
-        c.ring(
-            geo.x(cx),
-            geo.y(cy),
-            geo.s(52.0),
-            line_t * 1.3,
-            (190, 190, 190),
-        );
+        c.ring(geo.x(cx), geo.y(cy), geo.s(52.0), line_t * 1.3, pale);
         c.ring(geo.x(cx), geo.y(cy), geo.s(26.0), line_t, (120, 120, 120));
     }
     c.rring(
         (geo.x(858.0), geo.y(590.0), geo.x(918.0), geo.y(606.0)),
         geo.s(4.0),
         line_t,
-        (190, 190, 190),
+        pale,
         1.0,
     );
     c.rring(
         (geo.x(880.0), geo.y(568.0), geo.x(896.0), geo.y(628.0)),
         geo.s(4.0),
         line_t,
-        (190, 190, 190),
+        pale,
         1.0,
     );
     for (cx, cy, letter, rgb) in [
@@ -649,13 +808,7 @@ fn paint_pad(
         (1165.0, 503.0, "B", FACE_RED),
         (1109.0, 556.0, "A", FACE_GREEN),
     ] {
-        c.ring(
-            geo.x(cx),
-            geo.y(cy),
-            geo.s(22.0),
-            line_t * 1.3,
-            (190, 190, 190),
-        );
+        c.ring(geo.x(cx), geo.y(cy), geo.s(22.0), line_t * 1.3, pale);
         c.text_centred(
             geo.x(cx - 20.0),
             geo.x(cx + 20.0),
@@ -665,46 +818,36 @@ fn paint_pad(
             rgb,
         );
     }
-    c.ring(
-        geo.x(927.0),
-        geo.y(497.0),
-        geo.s(12.0),
-        line_t,
-        (190, 190, 190),
-    );
-    c.ring(
-        geo.x(999.0),
-        geo.y(497.0),
-        geo.s(12.0),
-        line_t,
-        (190, 190, 190),
-    );
+    c.ring(geo.x(927.0), geo.y(497.0), geo.s(12.0), line_t, pale);
+    c.ring(geo.x(999.0), geo.y(497.0), geo.s(12.0), line_t, pale);
     c.disc(geo.x(960.0), geo.y(468.0), geo.s(18.0), (110, 110, 110));
 
-    // Where each card's line ends on the pad, in the cards' order.
-    const AT: [(f32, f32); 16] = [
-        (811.0, 375.0),
-        (811.0, 405.0),
-        (822.0, 497.0),
-        (836.0, 514.0),
-        (927.0, 497.0),
-        (888.0, 572.0),
-        (868.0, 598.0),
-        (888.0, 626.0),
-        (1132.0, 375.0),
-        (1132.0, 405.0),
-        (1109.0, 452.0),
-        (1165.0, 503.0),
-        (1109.0, 556.0),
-        (1054.0, 503.0),
-        (999.0, 497.0),
-        (1032.0, 597.0),
+    // Where each card's line ends on the pad, in the cards' order: on the very button it is for (the sticks: the rim for the stick, the middle for its click).
+    const AT: [(f32, f32); 18] = [
+        (782.0, 349.0),  // Aim: left trigger
+        (776.0, 394.0),  // Weapon wheel: left bumper
+        (792.0, 487.0),  // Move: left stick (its rim)
+        (840.0, 505.0),  // Sprint: left stick click
+        (927.0, 497.0),  // Map / view
+        (888.0, 568.0),  // D-pad up
+        (860.0, 598.0),  // D-pad left
+        (888.0, 628.0),  // D-pad down
+        (916.0, 598.0),  // D-pad right
+        (1138.0, 349.0), // Shoot: right trigger
+        (1144.0, 394.0), // Take cover: right bumper
+        (1109.0, 452.0), // Interact: Y
+        (1165.0, 503.0), // Crouch: B
+        (1109.0, 556.0), // Jump: A
+        (1054.0, 503.0), // Melee: X
+        (999.0, 497.0),  // Pause
+        (1080.0, 579.0), // Look: right stick (its rim)
+        (1032.0, 597.0), // Look behind: right stick click
     ];
     for (i, card) in ctl.cards.iter().enumerate() {
-        let right = i >= 8;
+        let right = i >= 9;
         let x0 = if right { 1345.0 } else { 226.0 };
-        let y = 246.0 + (i % 8) as f32 * 66.0;
-        let (a, b) = (geo.y(y), geo.y(y + 56.0));
+        let y = 242.0 + (i % 9) as f32 * 58.0;
+        let (a, b) = (geo.y(y), geo.y(y + 50.0));
         let mid = (a + b) / 2.0;
         let plate = (geo.x(x0), a, geo.x(x0 + 350.0), b);
         let control = control_of(true, i);
@@ -784,7 +927,14 @@ fn paint_pad(
             } else {
                 c.rrect(r, geo.s(18.0), PANEL, 1.0);
                 c.rring(r, geo.s(18.0), line_t, EDGE, 1.0);
-                c.text_centred(r.0, r.2, mid, "Change", small, TEXT);
+                c.text_centred(
+                    r.0,
+                    r.2,
+                    mid,
+                    "Change",
+                    small,
+                    if ctl.locked { DIM } else { TEXT },
+                );
             }
             hits.push((r, Hit::Value(ROW_CARD + i, 0)));
         }
@@ -840,8 +990,38 @@ pub(super) fn sample(pad: bool) -> Controls {
         top: 0,
         waiting: control_index("jump").map(|c| (c, 0)),
         sens: (4, 12, "1.00".into()),
+        custom: vec!["Custom 1".into(), "Custom 2".into()],
+        custom_at: Some(0),
+        locked: false,
         invert_y: false,
         drive: true,
         note: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pad has a card for every direction of the D-pad, and both sticks have a stick card and a click card.
+    #[test]
+    fn pad_cards_are_complete() {
+        assert_eq!(CARDS.len(), 18);
+        for key in [
+            "dpad_up",
+            "dpad_down",
+            "dpad_left",
+            "dpad_right",
+            "crouch",
+            "look_behind",
+        ] {
+            assert!(CARDS.iter().any(|c| c.0 == key), "{key}");
+        }
+        assert!(CARDS.iter().any(|c| c.1 == "L") && CARDS.iter().any(|c| c.1 == "L3"));
+        assert!(CARDS.iter().any(|c| c.1 == "R") && CARDS.iter().any(|c| c.1 == "R3"));
+        // every card with a key is a real control
+        for c in CARDS.iter().filter(|c| !c.0.is_empty()) {
+            assert!(control_index(c.0).is_some(), "{}", c.0);
+        }
     }
 }

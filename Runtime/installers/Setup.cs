@@ -259,7 +259,8 @@ class Window : Form
             bool ok = Setup.Install(dir, false, Log, wantStart, wantDesk);
             BeginInvoke(new Action(delegate
             {
-                if (ok) { Log("Finished."); done = true; go.Text = "Close"; go.Enabled = true; }
+                // (The launcher was started by the install: this window has done its job and closes itself.)
+                if (ok) { Log("Finished. Opening ViceCity ..."); done = true; Close(); }
                 else { go.Enabled = true; browse.Enabled = true; dirBox.Enabled = true; startBox.Enabled = true; deskBox.Enabled = true; }
             }));
         });
