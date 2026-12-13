@@ -30,6 +30,34 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
 function Step([string]$s) { ''; "== $s" }
+# A zip with forward slashes in its entry names (Windows PowerShell's Compress-Archive writes backslashes: Windows does not mind, but unzip on a
+# Mac or Linux warns and exits with an error). .NET 4.6.1+ writes the right names; the result is checked entry by entry.
+function New-Zip([string]$FromDir, [string]$ZipPath, [int]$MinEntries = 10) {
+    if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $base = (Resolve-Path $FromDir).Path.TrimEnd('\')
+    $fs = [IO.File]::Open($ZipPath, [IO.FileMode]::Create)
+    $zip = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($item in (Get-ChildItem $base -Recurse -Force)) {
+            $name = $item.FullName.Substring($base.Length + 1).Replace('\', '/')
+            if ($item.PSIsContainer) {
+                # (an entry for an EMPTY folder, so it exists after unpacking: Game\Caches and the like)
+                if (-not (Get-ChildItem $item.FullName -Force | Select-Object -First 1)) { [void]$zip.CreateEntry($name + '/') }
+                continue
+            }
+            $entry = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = $item.LastWriteTime
+            $in = [IO.File]::OpenRead($item.FullName)
+            try { $out = $entry.Open(); try { $in.CopyTo($out) } finally { $out.Dispose() } } finally { $in.Dispose() }
+        }
+    } finally { $zip.Dispose(); $fs.Dispose() }
+    $z = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try { $bad = @($z.Entries | Where-Object { $_.FullName.Contains('\') }); $n = $z.Entries.Count } finally { $z.Dispose() }
+    if ($bad.Count) { throw "$ZipPath has $($bad.Count) entry names with a backslash (first: $($bad[0].FullName))" }
+    if ($n -lt $MinEntries) { throw "$ZipPath looks empty ($n entries)" }
+}
 # ---- code signing (only with -Sign) ----
 function Find-SignTool { $p = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1; if ($p) { $p.FullName } else { $null } }
 function Sign-Files([string[]]$Paths) {
@@ -139,7 +167,7 @@ if ($Sign) { Step 'sign the program files'; Sign-Files @((Join-Path $stage 'Vice
 Step 'portable zip'
 $zip = Join-Path $Out "ViceCity-Portable-$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+New-Zip $stage $zip
 "  $zip  ({0:N1} MB)" -f ((Get-Item $zip).Length / 1MB)
 
 Step 'installer'
@@ -169,7 +197,7 @@ foreach ($p in @(@('Linux', 'install.sh', $linuxTxt), @('Mac', 'install.command'
 $linuxExe = Join-Path $Out "ViceCity-Linux-$Version.tar.gz"; $macExe = Join-Path $Out "ViceCity-Mac-$Version.zip"
 foreach ($x in $linuxExe, $macExe) { if (Test-Path $x) { Remove-Item $x -Force } }
 Push-Location (Join-Path $pk 'Linux'); tar -czf $linuxExe *; Pop-Location
-Compress-Archive -Path (Join-Path $pk 'Mac\*') -DestinationPath $macExe -CompressionLevel Optimal
+New-Zip (Join-Path $pk 'Mac') $macExe 3
 Remove-Item $pk -Recurse -Force
 foreach ($x in $linuxExe, $macExe) { "  $x  ({0:N1} MB)" -f ((Get-Item $x).Length / 1MB) }
 Step 'checksums'

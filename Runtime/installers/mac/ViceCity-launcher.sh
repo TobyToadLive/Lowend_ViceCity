@@ -4,7 +4,11 @@
 APP_DIR="/Applications/ViceCity"
 SUPPORT="$HOME/Library/Application Support/ViceCity"
 mkdir -p "$SUPPORT"
-say() { /usr/bin/osascript -e "display dialog \"$1\" with title \"ViceCity\" buttons {\"OK\"} default button \"OK\"" >/dev/null 2>&1 || echo "$1"; }
+# (a message box; with VICECITY_NO_DIALOG set, or when no one answers within a minute, the text goes to the terminal instead and nothing waits)
+say() {
+  if [ -n "${VICECITY_NO_DIALOG:-}" ]; then echo "$1"; return; fi
+  /usr/bin/osascript -e "display dialog \"$1\" with title \"ViceCity\" buttons {\"OK\"} default button \"OK\" giving up after 60" >/dev/null 2>&1 || echo "$1"
+}
 WINE=""
 for c in "/usr/local/bin/gameportingtoolkit" "$(command -v wine64 2>/dev/null || true)" "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine"; do
   if [ -n "$c" ] && [ -x "$c" ]; then WINE="$c"; break; fi

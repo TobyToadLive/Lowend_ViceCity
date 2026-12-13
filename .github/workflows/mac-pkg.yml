@@ -17,6 +17,7 @@ permissions:
 jobs:
   pkg:
     runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Download the portable zip of the release
@@ -26,6 +27,7 @@ jobs:
       - name: Build the installer package
         run: bash Runtime/installers/mac/build-pkg.sh "$RUNNER_TEMP/ViceCity-Portable-${{ inputs.version }}.zip" "${{ inputs.version }}" "$RUNNER_TEMP/out"
       - name: Test it - install on this Mac and check the result
+        timeout-minutes: 5
         run: bash Runtime/installers/mac/test-pkg.sh "$RUNNER_TEMP/out/ViceCity-Mac-${{ inputs.version }}.pkg"
       - name: Attach the package to the release
         env:

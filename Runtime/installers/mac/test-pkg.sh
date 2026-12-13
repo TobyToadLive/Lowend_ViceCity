@@ -18,7 +18,7 @@ check "the app has an icon"               "[ -f /Applications/ViceCity.app/Conte
 check "the install folder is writable by its owner" "[ -w /Applications/ViceCity/Game ]"
 check "the README is there"               "[ -f /Applications/ViceCity/README.txt ]"
 echo "--- without the Windows layer the app says so instead of crashing"
-set +e; /Applications/ViceCity.app/Contents/MacOS/ViceCity >/tmp/vc-launch.out 2>&1; code=$?; set -e; echo "exit $code"; cat /tmp/vc-launch.out | head -3
+set +e; VICECITY_NO_DIALOG=1 /Applications/ViceCity.app/Contents/MacOS/ViceCity >/tmp/vc-launch.out 2>&1 </dev/null; code=$?; set -e; echo "exit $code"; cat /tmp/vc-launch.out | head -3
 check "the app exits with a message when no Windows layer is installed" "[ $code -ne 0 ]"
 sudo rm -rf /Applications/ViceCity /Applications/ViceCity.app; rm -f /tmp/vicecity-skip-rosetta
 [ $fail -eq 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
