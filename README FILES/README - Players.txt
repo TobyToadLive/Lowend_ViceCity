@@ -22,14 +22,17 @@ WHAT YOU NEED
    Build Tools (C++), Git and the Windows 10/11 SDK (it provides dxc.exe); the launcher can install those too (winget).
 
 
-INSTALLING (two ways, same contents; both are on the repository's Releases page)
+INSTALLING (four downloads on the repository's Releases page; they all hold the same program)
 ------------------------------------------------------------------------------
  A. ViceCity-Setup-<version>.exe  the installer: pick a folder (it asks for administrator rights only if the folder needs
                                   them), it unpacks, checks this PC, fetches the vendor files, and opens the launcher.
  B. ViceCity-Portable-<version>.zip  unpack it anywhere you can write and double-click ViceCity.exe. No administrator rights.
  Windows may warn "unknown publisher": the files are not code-signed yet. The checksums are in SHA256SUMS.txt.
- Linux and Mac installers also exist (install.sh, install.command, inside the zip's Runtime\installers folder). They are
- EXPERIMENTAL and have not been run on a real Linux or Mac PC yet: they use Wine / Proton or Apple's Game Porting Toolkit.
+ C. ViceCity-Linux-<version>.tar.gz   Linux package (EXPERIMENTAL, not tested on a real Linux PC yet): unpack it, run "bash install.sh";
+                                       it uses Wine or Proton (vkd3d-proton) and tells you what is missing. INSTALL.txt inside.
+ D. ViceCity-Mac-<version>.zip         Mac package (EXPERIMENTAL, not tested on a real Mac yet, Apple silicon): unzip it, run
+                                       "bash install.command"; it uses Apple's Game Porting Toolkit or CrossOver. INSTALL.txt inside.
+ All four downloads are on the repository's Releases page; every file is listed in SHA256SUMS.txt.
 
 
 FIRST START

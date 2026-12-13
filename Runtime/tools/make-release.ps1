@@ -8,6 +8,8 @@
 #   ViceCity-<version>\                     the staged tree (what the zip and the installer hold)
 #   ViceCity-Portable-<version>.zip         unpack anywhere writable, double-click ViceCity.exe
 #   ViceCity-Setup-<version>.exe            the installer (it holds the same tree; see installer\Setup.cs)
+#   ViceCity-Linux-<version>.tar.gz         EXPERIMENTAL Linux package: install.sh + INSTALL.txt + the portable zip (Wine / Proton)
+#   ViceCity-Mac-<version>.zip              EXPERIMENTAL Mac package: install.command + INSTALL.txt + the portable zip (Game Porting Toolkit / CrossOver)
 #   SHA256SUMS.txt
 # The tree has the BUILT program (bin\vicecity.exe, the replacement shaders) and no source: launcher\install.ps1 and setup.ps1 see that
 # and skip the build tools. NOT in it: the game, DLSS and FidelityFX DLLs (the vendors' own; setup.ps1 says where to get them),
@@ -121,8 +123,29 @@ $setupExe = Join-Path $Out "ViceCity-Setup-$Version.exe"
 if (-not (Test-Path $setupExe)) { throw 'the installer was not built' }
 "  $setupExe  ({0:N1} MB)" -f ((Get-Item $setupExe).Length / 1MB)
 
+Step 'Linux and Mac packages (experimental, untested on real PCs)'
+# Each package is self-contained: its installer script, a short INSTALL.txt and the portable zip the script unpacks.
+$pk = Join-Path $Out "pkg-$Version"
+if (Test-Path $pk) { Remove-Item $pk -Recurse -Force }
+$linuxExe = $null; $macExe = $null
+$inst = Join-Path $program 'installers'
+$linuxTxt = "ViceCity for Linux - EXPERIMENTAL, NOT TESTED on a real Linux PC yet.`nIt runs the Windows program through Wine or Proton (vkd3d-proton). Needs: unzip, Wine 9+ or umu-run (Proton-GE), a Vulkan driver with ray queries and mesh shaders, and YOUR OWN copy of the game.`n`n  1. Put this whole folder anywhere (use a path with plain ASCII letters).`n  2. bash install.sh        (it checks your PC and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.sh`n`nVerify the download with SHA256SUMS.txt on the Releases page. Licence: GPL-3.0-or-later.`n"
+$macTxt = "ViceCity for Mac - EXPERIMENTAL, NOT TESTED on a real Mac yet. Apple silicon only.`nIt runs the Windows program through Apple's Game Porting Toolkit or CrossOver. Needs Rosetta, one of those two, and YOUR OWN copy of the game.`n`n  1. Unzip this package anywhere.`n  2. In Terminal, in that folder: bash install.command   (it checks your Mac and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.command`n`nVerify the download with SHA256SUMS.txt on the Releases page. Licence: GPL-3.0-or-later.`n"
+foreach ($p in @(@('Linux', 'install.sh', $linuxTxt), @('Mac', 'install.command', $macTxt))) {
+    $d = Join-Path $pk $p[0]; New-Item -ItemType Directory -Force $d | Out-Null
+    # (LF line endings: a script with CRLF does not run on Linux or macOS)
+    [IO.File]::WriteAllText((Join-Path $d $p[1]), ((Get-Content (Join-Path $inst $p[1]) -Raw) -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $d 'INSTALL.txt'), ($p[2] -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    Copy-Item $zip $d -Force
+}
+$linuxExe = Join-Path $Out "ViceCity-Linux-$Version.tar.gz"; $macExe = Join-Path $Out "ViceCity-Mac-$Version.zip"
+foreach ($x in $linuxExe, $macExe) { if (Test-Path $x) { Remove-Item $x -Force } }
+Push-Location (Join-Path $pk 'Linux'); tar -czf $linuxExe *; Pop-Location
+Compress-Archive -Path (Join-Path $pk 'Mac\*') -DestinationPath $macExe -CompressionLevel Optimal
+Remove-Item $pk -Recurse -Force
+foreach ($x in $linuxExe, $macExe) { "  $x  ({0:N1} MB)" -f ((Get-Item $x).Length / 1MB) }
 Step 'checksums'
-$sums = foreach ($f in $zip, $setupExe) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $f) }
+$sums = foreach ($f in $zip, $setupExe, $linuxExe, $macExe) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLower() + '  ' + (Split-Path -Leaf $f) }
 Set-Content (Join-Path $Out 'SHA256SUMS.txt') $sums -Encoding ascii
 $sums
 ''

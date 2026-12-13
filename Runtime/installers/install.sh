@@ -5,6 +5,7 @@
 # Needs: unzip, Wine (9 or newer) or Proton-GE (through umu-run), a Vulkan driver with ray queries and mesh shaders (vulkaninfo),
 # and your own copy of the game, put in ~/ViceCity/Game afterwards. It changes nothing outside the folder and ~/.local/share/applications.
 set -euo pipefail
+cd "$(dirname "$0")"
 ZIP="${1:-$(ls -1 ViceCity-Portable-*.zip 2>/dev/null | head -n1 || true)}"
 DEST="${VICECITY_DIR:-$HOME/ViceCity}"
 say() { printf '%s\n' "$*"; }
