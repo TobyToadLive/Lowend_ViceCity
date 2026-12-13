@@ -392,3 +392,6 @@ Unification state 13 Dec 15:20: deployed the unified runtime to Runtime\bin and 
 
 ## 2026-12-13 15:34
 Unification final sweep 13 Dec 15:40: settings.ini of an older program now gets the new options appended at load (hle settings/file.rs add_missing, one unit test); real launcher path on the 3050 after the last build: warm manifest loaded, 44.3 ms idle scene, crowd_density and traffic_density present in the file. cargo test --workspace 32 groups ok, test-launcher, test-tools, test-update, wizard self-test, check-mds all 0 failures; cargo fmt over gpu, game, hle, app, core (not the shader crate). Crowd/traffic set to 0 on the 3050 route: median 48 ms against 47.7 ms, so the sliders are installed (no hook warning) but their effect was not seen on that quiet route.
+
+## 2026-12-13 15:53
+PUSH 13 Dec 16:05: main 0ec6ded..98287ae, one squashed commit of the unify branch (352 files). Gates passed: guards, cargo test --workspace, launcher tests. Not published: no release (v1.0.4 waits for the user's yes, and with it the updater-bug warning on the v1.0.0 and v1.0.1 pages). Open after the push: the GTX 1650 hang of the unified runtime (legacy runtime used meanwhile), AMER's own binary on the 1650 untried, auto texture band for 4 GB cards, crowd/traffic effect not yet seen in a busy street, E4 rest (pad rename and new/delete of custom profiles), E7 crash report.
