@@ -2317,7 +2317,7 @@ fn with_mock_os<R>(f: impl FnOnce(&mut MockOsState) -> R) -> Option<R> {
 
 #[cfg(windows)]
 fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-#[cfg(test)]
+    #[cfg(test)]
     if let Some((default_ok, hook)) = with_mock_os(|mock| {
         mock.ops.push(MockOsOp::RegisterRaw(hwnd as usize));
         (mock.register_result, mock.register_hook.clone())
@@ -3679,8 +3679,16 @@ pub fn menu_pointer(aspect: f32) -> Option<(f32, f32, bool)> {
 /// A point of a `w` x `h` window as a part of the picture shown in it (`aspect` wide for each high), as large as it
 /// goes and centred.
 fn over_picture(x: f32, y: f32, w: f32, h: f32, aspect: f32) -> (f32, f32) {
-    let aspect = if aspect.is_finite() && aspect > 0.1 { aspect } else { w / h };
-    let (dw, dh) = if w / h > aspect { (h * aspect, h) } else { (w, w / aspect) };
+    let aspect = if aspect.is_finite() && aspect > 0.1 {
+        aspect
+    } else {
+        w / h
+    };
+    let (dw, dh) = if w / h > aspect {
+        (h * aspect, h)
+    } else {
+        (w, w / aspect)
+    };
     ((x - (w - dw) / 2.0) / dw, (y - (h - dh) / 2.0) / dh)
 }
 

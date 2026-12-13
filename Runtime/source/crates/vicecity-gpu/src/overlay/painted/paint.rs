@@ -15,9 +15,26 @@ pub(super) struct Snapshot {
     /// Whether any frame counts yet (until then the figures show "--").
     pub(super) counted: bool,
     pub(super) height: u32,
+    /// The advanced panel's figures (none: the small panel).
+    pub(super) full: Option<Full>,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+/// What only the advanced panel shows.
+#[derive(Clone, Default)]
+pub(super) struct Full {
+    /// The last frames' times, oldest first.
+    pub(super) graph: Vec<f32>,
+    /// The last minute's 1 %, 0.1 % lows and longest frame, in ms.
+    pub(super) lows: Option<[f32; 3]>,
+    /// Card memory used and its budget; the streamed textures' share and the aim; commit and its limit (bytes).
+    pub(super) card: Option<(u64, u64)>,
+    pub(super) streaming: Option<(u64, u64)>,
+    pub(super) commit: (u64, u64),
+    /// Threads' worth of processor time in use, and the PC's threads.
+    pub(super) cpu: Option<(f64, u32)>,
+    /// Pipelines made, being made, waiting.
+    pub(super) pipelines: [u64; 3],
+    pub(super) upscaler: String,
+    pub(super) framegen: String,
+    pub(super) limit: String,
+}

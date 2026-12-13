@@ -113,7 +113,9 @@ fn design_label(key: &str) -> Option<&'static str> {
 /// Whether the screen leaves a value (an index into the option's picks, the default first) out of its pills.
 fn hidden(opt: &super::Opt, index: usize) -> bool {
     design_label(opt.def.key).is_some()
-        && (index == 0 || (opt.def.key == "upscaler_mode" && opt.def.choices[index - 1].text == "ultra quality"))
+        && (index == 0
+            || (opt.def.key == "upscaler_mode"
+                && opt.def.choices[index - 1].text == "ultra quality"))
 }
 
 /// A value's short, capitalised words (`ultra performance` is `Ultra perf.`).
@@ -128,7 +130,8 @@ fn pretty(v: &str) -> String {
         "ultra quality" => String::new(),
         other => {
             let mut c = other.chars();
-            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            c.next()
+                .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
         }
     }
 }
@@ -139,11 +142,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &[
-                    "upscaler",
-                    "upscaler_mode",
-                    "upscaler_sharpening",
-                ],
+                &["upscaler", "upscaler_mode", "upscaler_sharpening"],
             ),
             (
                 "look.section.generation",
@@ -957,7 +956,12 @@ fn view(s: &State) -> View {
                                         .collect();
                                     let at = opt.wanted.or_else(|| {
                                         let d = opt.display_text(None).to_lowercase();
-                                        let d = d.split_once('(').map_or(d.as_str(), |x| x.1).trim_end_matches(')').trim().to_owned();
+                                        let d = d
+                                            .split_once('(')
+                                            .map_or(d.as_str(), |x| x.1)
+                                            .trim_end_matches(')')
+                                            .trim()
+                                            .to_owned();
                                         raw.iter().position(|r| r.to_lowercase() == d)
                                     });
                                     let shown: Vec<String> = std::iter::once(String::new())
@@ -1356,6 +1360,55 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
+/// The output's size as the last present gave it (0: not yet known).
+static OUTPUT_SIZE: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0));
+/// The newest view waiting to be painted, and the worker that paints it.
+static WORK: std::sync::Mutex<Option<View>> = std::sync::Mutex::new(None);
+static WORK_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static WORKER: std::sync::Once = std::sync::Once::new();
+/// Bumped when the screen closes: a picture painted for an earlier opening is not shown.
+static OPENING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The screen was closed: nothing waiting is painted or shown any more.
+pub(super) fn cancel() {
+    OPENING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *WORK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Paints the views handed to it, one at a time, newest first, OFF the game's frame thread (a repaint takes 50 to 90 ms: done at the present
+/// it was a visible hitch at every click or hover), and gives each finished picture to the overlay, which then only copies it.
+fn worker() {
+    use std::sync::atomic::Ordering;
+    loop {
+        let (v, opening) = {
+            let mut held = WORK.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(v) = held.take() {
+                    break (v, OPENING.load(Ordering::Acquire));
+                }
+                held = WORK_WAKE.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let (w, h) = *OUTPUT_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((pw, ph, px)) = paint(&v, w, h) else {
+            continue;
+        };
+        if OPENING.load(Ordering::Acquire) != opening {
+            continue;
+        }
+        let done = Arc::new(px);
+        vicecity_gpu::overlay::show_painted(Arc::new(move |w, h| {
+            *OUTPUT_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = (w, h);
+            if (w, h) == (pw, ph) {
+                Some((pw, ph, done.as_ref().clone()))
+            } else {
+                // (the output changed size since: paint for it here, once)
+                paint(&v, w, h)
+            }
+        }));
+    }
+}
+
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &State) -> bool {
@@ -1363,14 +1416,28 @@ pub(super) fn show(s: &State) -> bool {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
-        return false;
+    let known = *OUTPUT_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+    if known.0 == 0 {
+        // The first picture of an opening, before the output's size is known: painted at the present (as before), which also tells the size.
+        // A first painting here, small, tells whether GDI paints at all.
+        if paint(&v, 320, 180).is_none() {
+            return false;
+        }
+        vicecity_gpu::overlay::show_painted(Arc::new(move |w, h| {
+            *OUTPUT_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = (w, h);
+            paint(&v, w, h)
+        }));
+        return true;
     }
-    vicecity_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("menu-painter".to_owned())
+            .spawn(worker);
+    });
+    *WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    WORK_WAKE.notify_one();
     true
 }
-
 // ---------------------------------------------------------------- painting
 
 type Rgb = (u8, u8, u8);
@@ -1844,7 +1911,11 @@ pub(super) fn pointer(s: &mut State, u: f32, v: f32, down: bool) -> bool {
         && let Some(Hit::Value(r, _)) = hit
         && r >= controls::ROW_BIND
     {
-        let to = if r >= controls::ROW_CARD { r - controls::ROW_CARD } else { r - controls::ROW_BIND };
+        let to = if r >= controls::ROW_CARD {
+            r - controls::ROW_CARD
+        } else {
+            r - controls::ROW_BIND
+        };
         if s.menu.look.bind != to {
             s.menu.look.bind = to;
             changed = true;
@@ -2034,7 +2105,13 @@ fn foot_button(
     let boxed = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
         let key_w = kw + geo.s(20.0);
-        c.rring((right - key_w, mid - r, right, mid + r), r, geo.s(1.6).max(1.0), DIM, 1.0);
+        c.rring(
+            (right - key_w, mid - r, right, mid + r),
+            r,
+            geo.s(1.6).max(1.0),
+            DIM,
+            1.0,
+        );
         c.text(right - key_w + geo.s(10.0), mid, k, key_font, TEXT);
         key_w
     };
@@ -2102,7 +2179,13 @@ fn segments(
     let (h, inset) = (geo.s(44.0), geo.s(3.0));
     let (y0, y1) = (mid - h / 2.0, mid + h / 2.0);
     c.rrect((x, y0, x + total, y1), h / 2.0, CARD, 1.0);
-    c.rring((x, y0, x + total, y1), h / 2.0, geo.s(1.4).max(1.0), EDGE, 1.0);
+    c.rring(
+        (x, y0, x + total, y1),
+        h / 2.0,
+        geo.s(1.4).max(1.0),
+        EDGE,
+        1.0,
+    );
     let mut at = x + inset;
     for (i, v) in values.iter().enumerate() {
         if v.is_empty() {
@@ -2119,7 +2202,13 @@ fn segments(
             );
         }
         if choosing == Some(i) {
-            c.rring((a, y0 + inset, b, y1 - inset), (h - 2.0 * inset) / 2.0, geo.s(2.0), TEXT, 1.0);
+            c.rring(
+                (a, y0 + inset, b, y1 - inset),
+                (h - 2.0 * inset) / 2.0,
+                geo.s(2.0),
+                TEXT,
+                1.0,
+            );
         }
         c.text_centred(
             a,
@@ -2168,7 +2257,14 @@ fn stepper(
     );
     let ink = if dim { DIM } else { TEXT };
     let shown = c.fitted(value, font, w - geo.s(110.0));
-    c.text_centred(x, x + w, mid, &shown, font, if steps { ink } else { YELLOW });
+    c.text_centred(
+        x,
+        x + w,
+        mid,
+        &shown,
+        font,
+        if steps { ink } else { YELLOW },
+    );
     if steps {
         let ch = geo.s(17.0);
         c.chevron(x + geo.s(30.0), mid, ch, false, YELLOW);
@@ -2198,8 +2294,17 @@ fn slider(
 ) -> f32 {
     let font = (BODY_FACE, geo.px(19.0), 700);
     let (w, th) = (geo.s(420.0), geo.s(8.0));
-    let frac = if count > 1 { at as f32 / (count - 1) as f32 } else { 0.0 };
-    c.rrect((x, mid - th / 2.0, x + w, mid + th / 2.0), th / 2.0, CARD, 1.0);
+    let frac = if count > 1 {
+        at as f32 / (count - 1) as f32
+    } else {
+        0.0
+    };
+    c.rrect(
+        (x, mid - th / 2.0, x + w, mid + th / 2.0),
+        th / 2.0,
+        CARD,
+        1.0,
+    );
     c.rrect(
         (x, mid - th / 2.0, x + w * frac, mid + th / 2.0),
         th / 2.0,
@@ -2210,7 +2315,10 @@ fn slider(
     c.disc(x + w * frac, mid, r, TEXT);
     let end = x + w + geo.s(24.0);
     c.text(end, mid, value, font, if dim { DIM } else { TEXT });
-    hits.push(((x - r, mid - geo.s(20.0), x + w + r, mid + geo.s(20.0)), Hit::Slider(row)));
+    hits.push((
+        (x - r, mid - geo.s(20.0), x + w + r, mid + geo.s(20.0)),
+        Hit::Slider(row),
+    ));
     sliders.push((row, x, x + w));
     end + geo.s(60.0)
 }
@@ -2260,7 +2368,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // The bar: the name at the left, the tabs in the middle, the pause mark at the right.
     c.rect(0.0, 0.0, w as f32, bar_h, (0, 0, 0), 1.0, true);
     c.rect(0.0, bar_h - line_t, w as f32, bar_h, EDGE, 1.0, true);
-    c.text(geo.x(28.0).min(geo.s(40.0)), bar_h / 2.0, "VICECITY", (HEAD_FACE, geo.px(22.0), 700), YELLOW);
+    c.text(
+        geo.x(28.0).min(geo.s(40.0)),
+        bar_h / 2.0,
+        "VICECITY",
+        (HEAD_FACE, geo.px(22.0), 700),
+        YELLOW,
+    );
     let names: Vec<String> = v.tabs.iter().map(|t| t.to_uppercase()).collect();
     let widths: Vec<f32> = names
         .iter()
@@ -2270,9 +2384,24 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     for (i, n) in names.iter().enumerate() {
         let (x0, x1) = (x, x + widths[i]);
         let on = i == v.tab;
-        c.text_centred(x0, x1, bar_h / 2.0 - geo.s(1.0), n, tab_font, if on { YELLOW } else { TEXT });
+        c.text_centred(
+            x0,
+            x1,
+            bar_h / 2.0 - geo.s(1.0),
+            n,
+            tab_font,
+            if on { YELLOW } else { TEXT },
+        );
         if on {
-            c.rect(x0 + geo.s(18.0), bar_h - geo.s(5.0), x1 - geo.s(18.0), bar_h - geo.s(1.0), YELLOW, 1.0, true);
+            c.rect(
+                x0 + geo.s(18.0),
+                bar_h - geo.s(5.0),
+                x1 - geo.s(18.0),
+                bar_h - geo.s(1.0),
+                YELLOW,
+                1.0,
+                true,
+            );
         }
         hits.push(((x0, 0.0, x1, bar_h), Hit::Tab(i)));
         x = x1;
@@ -2280,154 +2409,264 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     {
         let (by0, by1) = (geo.s(11.0), geo.s(41.0));
         let small = (HEAD_FACE, geo.px(15.0), 700);
-        c.rrect((right(1560.0), by0, right(1760.0), by1), geo.s(15.0), (34, 27, 8), 1.0);
-        c.rring((right(1560.0), by0, right(1760.0), by1), geo.s(15.0), line_t, YELLOW_DIM, 1.0);
-        c.text_centred(right(1560.0), right(1760.0), (by0 + by1) / 2.0, "GAME PAUSED", small, YELLOW);
-        c.rrect((right(1776.0), by0, right(1832.0), by1), geo.s(15.0), CARD, 1.0);
-        c.rring((right(1776.0), by0, right(1832.0), by1), geo.s(15.0), line_t, EDGE, 1.0);
-        c.text_centred(right(1776.0), right(1832.0), (by0 + by1) / 2.0, "~", (HEAD_FACE, geo.px(18.0), 700), TEXT);
+        c.rrect(
+            (right(1560.0), by0, right(1760.0), by1),
+            geo.s(15.0),
+            (34, 27, 8),
+            1.0,
+        );
+        c.rring(
+            (right(1560.0), by0, right(1760.0), by1),
+            geo.s(15.0),
+            line_t,
+            YELLOW_DIM,
+            1.0,
+        );
+        c.text_centred(
+            right(1560.0),
+            right(1760.0),
+            (by0 + by1) / 2.0,
+            "GAME PAUSED",
+            small,
+            YELLOW,
+        );
+        c.rrect(
+            (right(1776.0), by0, right(1832.0), by1),
+            geo.s(15.0),
+            CARD,
+            1.0,
+        );
+        c.rring(
+            (right(1776.0), by0, right(1832.0), by1),
+            geo.s(15.0),
+            line_t,
+            EDGE,
+            1.0,
+        );
+        c.text_centred(
+            right(1776.0),
+            right(1832.0),
+            (by0 + by1) / 2.0,
+            "~",
+            (HEAD_FACE, geo.px(18.0), 700),
+            TEXT,
+        );
     }
 
     // The list: headings 44 high (14 more before all but the first), rows 58; it scrolls.
     if let Some(ctl) = &v.controls {
         controls::paint(&mut c, geo, ctl, &mut hits, &mut sliders);
     } else {
-    let (top, bottom): (f32, f32) = (170.0, 862.0);
-    let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
-    let mut y = top;
-    for (i, l) in v.lines.iter().enumerate() {
-        let hh = if matches!(l, Line::Heading(_)) {
-            if i > 0 {
-                y += 14.0;
-            }
-            44.0
-        } else {
-            58.0
-        };
-        ys.push((y, y + hh));
-        y += hh;
-    }
-    let content_end = y;
-    let mut scroll: f32 = 0.0;
-    if let Some(&(_, end)) = ys.get(v.picked) {
-        let at = v.picked;
-        let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) {
-            at - 1
-        } else {
-            at
-        };
-        if end > bottom {
-            scroll = end - bottom;
-        }
-        if ys[first].0 - scroll < top {
-            scroll = ys[first].0 - top;
-        }
-    }
-    scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let mut row_n = 0usize;
-    for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
-        let this = row_n;
-        if matches!(l, Line::Row { .. }) {
-            row_n += 1;
-        }
-        let (y0, y1) = (y0 - scroll, y1 - scroll);
-        if y0 < top - 0.5 || y1 > bottom + 0.5 {
-            continue;
-        }
-        let mid = geo.y((y0 + y1) / 2.0);
-        match l {
-            Line::Heading(title) => {
-                c.text(geo.x(234.0), geo.y(y0 + 30.0), &title_case(title), head_font, YELLOW);
-            }
-            Line::Row {
-                label,
-                value,
-                values,
-                control: _,
-                dim,
-                pending,
-            } => {
-                let picked = i == v.picked;
-                let (rx0, rx1) = (geo.x(226.0), geo.x(1290.0));
-                if picked {
-                    c.rrect((rx0, geo.y(y0 + 3.0), rx1, geo.y(y1 - 3.0)), geo.s(20.0), (40, 33, 14), 1.0);
-                    c.rring((rx0, geo.y(y0 + 3.0), rx1, geo.y(y1 - 3.0)), geo.s(20.0), line_t, YELLOW_DIM, 1.0);
+        let (top, bottom): (f32, f32) = (170.0, 862.0);
+        let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
+        let mut y = top;
+        for (i, l) in v.lines.iter().enumerate() {
+            let hh = if matches!(l, Line::Heading(_)) {
+                if i > 0 {
+                    y += 14.0;
                 }
-                hits.push(((rx0, geo.y(y0), rx1, geo.y(y1)), Hit::Row(this)));
-                if *pending {
-                    c.disc(geo.x(214.0), mid, geo.s(4.0), YELLOW);
+                44.0
+            } else {
+                58.0
+            };
+            ys.push((y, y + hh));
+            y += hh;
+        }
+        let content_end = y;
+        let mut scroll: f32 = 0.0;
+        if let Some(&(_, end)) = ys.get(v.picked) {
+            let at = v.picked;
+            let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) {
+                at - 1
+            } else {
+                at
+            };
+            if end > bottom {
+                scroll = end - bottom;
+            }
+            if ys[first].0 - scroll < top {
+                scroll = ys[first].0 - top;
+            }
+        }
+        scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
+        let mut row_n = 0usize;
+        for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
+            let this = row_n;
+            if matches!(l, Line::Row { .. }) {
+                row_n += 1;
+            }
+            let (y0, y1) = (y0 - scroll, y1 - scroll);
+            if y0 < top - 0.5 || y1 > bottom + 0.5 {
+                continue;
+            }
+            let mid = geo.y((y0 + y1) / 2.0);
+            match l {
+                Line::Heading(title) => {
+                    c.text(
+                        geo.x(234.0),
+                        geo.y(y0 + 30.0),
+                        &title_case(title),
+                        head_font,
+                        YELLOW,
+                    );
                 }
-                let label = c.fitted(label, label_font, geo.s(290.0));
-                c.text(geo.x(246.0), mid, &label, label_font, if *dim { DIM } else { TEXT });
-                let cx = geo.x(560.0);
-                let room = geo.x(1272.0) - cx;
-                let now = values.iter().position(|x| x == value).unwrap_or(0);
-                let shown = values.iter().filter(|x| !x.is_empty()).count();
-                if shown <= 1 {
-                    stepper(&mut c, geo, &mut hits, this, cx, mid, value, *dim, false);
-                } else if shown > 6 {
-                    slider(&mut c, geo, &mut hits, &mut sliders, this, cx, mid, value, now, values.len(), *dim);
-                } else {
-                    let choosing = if picked { v.choosing } else { None };
-                    if segments(&mut c, geo, &mut hits, this, cx, mid, room, values, now, *dim, choosing).is_none() {
-                        stepper(&mut c, geo, &mut hits, this, cx, mid, value, *dim, true);
+                Line::Row {
+                    label,
+                    value,
+                    values,
+                    control: _,
+                    dim,
+                    pending,
+                } => {
+                    let picked = i == v.picked;
+                    let (rx0, rx1) = (geo.x(226.0), geo.x(1290.0));
+                    if picked {
+                        c.rrect(
+                            (rx0, geo.y(y0 + 3.0), rx1, geo.y(y1 - 3.0)),
+                            geo.s(20.0),
+                            (40, 33, 14),
+                            1.0,
+                        );
+                        c.rring(
+                            (rx0, geo.y(y0 + 3.0), rx1, geo.y(y1 - 3.0)),
+                            geo.s(20.0),
+                            line_t,
+                            YELLOW_DIM,
+                            1.0,
+                        );
+                    }
+                    hits.push(((rx0, geo.y(y0), rx1, geo.y(y1)), Hit::Row(this)));
+                    if *pending {
+                        c.disc(geo.x(214.0), mid, geo.s(4.0), YELLOW);
+                    }
+                    let label = c.fitted(label, label_font, geo.s(290.0));
+                    c.text(
+                        geo.x(246.0),
+                        mid,
+                        &label,
+                        label_font,
+                        if *dim { DIM } else { TEXT },
+                    );
+                    let cx = geo.x(560.0);
+                    let room = geo.x(1272.0) - cx;
+                    let now = values.iter().position(|x| x == value).unwrap_or(0);
+                    let shown = values.iter().filter(|x| !x.is_empty()).count();
+                    if shown <= 1 {
+                        stepper(&mut c, geo, &mut hits, this, cx, mid, value, *dim, false);
+                    } else if shown > 6 {
+                        slider(
+                            &mut c,
+                            geo,
+                            &mut hits,
+                            &mut sliders,
+                            this,
+                            cx,
+                            mid,
+                            value,
+                            now,
+                            values.len(),
+                            *dim,
+                        );
+                    } else {
+                        let choosing = if picked { v.choosing } else { None };
+                        if segments(
+                            &mut c, geo, &mut hits, this, cx, mid, room, values, now, *dim,
+                            choosing,
+                        )
+                        .is_none()
+                        {
+                            stepper(&mut c, geo, &mut hits, this, cx, mid, value, *dim, true);
+                        }
                     }
                 }
             }
         }
-    }
-    // More above or below: a thin bar at the list's right, as long as the part shown.
-    let total = content_end - top;
-    if total > bottom - top + 0.5 {
-        let shown = (bottom - top) / total;
-        let t0 = top + (bottom - top) * (scroll / total);
-        let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rrect((geo.x(1296.0), geo.y(top), geo.x(1302.0), geo.y(bottom)), geo.s(3.0), CARD, 1.0);
-        c.rrect((geo.x(1296.0), geo.y(t0), geo.x(1302.0), geo.y(t1)), geo.s(3.0), (96, 96, 96), 1.0);
-    }
+        // More above or below: a thin bar at the list's right, as long as the part shown.
+        let total = content_end - top;
+        if total > bottom - top + 0.5 {
+            let shown = (bottom - top) / total;
+            let t0 = top + (bottom - top) * (scroll / total);
+            let t1 = (t0 + (bottom - top) * shown).min(bottom);
+            c.rrect(
+                (geo.x(1296.0), geo.y(top), geo.x(1302.0), geo.y(bottom)),
+                geo.s(3.0),
+                CARD,
+                1.0,
+            );
+            c.rrect(
+                (geo.x(1296.0), geo.y(t0), geo.x(1302.0), geo.y(t1)),
+                geo.s(3.0),
+                (96, 96, 96),
+                1.0,
+            );
+        }
 
-    // The help of the row picked, on the right.
-    let (hx0, hx1): (f32, f32) = (1330.0, 1690.0);
-    let mut lines: Vec<(String, Font, Rgb)> = Vec::new();
-    lines.push((v.help_title.clone(), help_strong, TEXT));
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0 - 40.0)) {
-        lines.push((l, help_font, DIM));
-    }
-    for note in &v.notes {
-        let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-        for (part, rgb) in [(warn, WARN), (plain, TEXT)] {
-            for l in c.wrap(part, help_font, geo.s(hx1 - hx0 - 40.0)) {
-                lines.push((l, help_font, rgb));
+        // The help of the row picked, on the right.
+        let (hx0, hx1): (f32, f32) = (1330.0, 1690.0);
+        let mut lines: Vec<(String, Font, Rgb)> = Vec::new();
+        lines.push((v.help_title.clone(), help_strong, TEXT));
+        for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0 - 40.0)) {
+            lines.push((l, help_font, DIM));
+        }
+        for note in &v.notes {
+            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+            for (part, rgb) in [(warn, WARN), (plain, TEXT)] {
+                for l in c.wrap(part, help_font, geo.s(hx1 - hx0 - 40.0)) {
+                    lines.push((l, help_font, rgb));
+                }
             }
         }
-    }
-    let line_h = 26.0;
-    let card_h = (28.0 + 36.0 + lines.len() as f32 * line_h + 20.0).clamp(120.0, 600.0);
-    let card = (geo.x(hx0 - 20.0), geo.y(top), geo.x(hx1 + 20.0), geo.y(top + card_h));
-    c.rrect(card, geo.s(22.0), CARD, 1.0);
-    c.rring(card, geo.s(22.0), line_t, EDGE, 1.0);
-    let mut hy = top + 38.0;
-    for (n, (l, f, rgb)) in lines.iter().enumerate() {
-        if hy + 14.0 > top + card_h {
-            break;
+        let line_h = 26.0;
+        let card_h = (28.0 + 36.0 + lines.len() as f32 * line_h + 20.0).clamp(120.0, 600.0);
+        let card = (
+            geo.x(hx0 - 20.0),
+            geo.y(top),
+            geo.x(hx1 + 20.0),
+            geo.y(top + card_h),
+        );
+        c.rrect(card, geo.s(22.0), CARD, 1.0);
+        c.rring(card, geo.s(22.0), line_t, EDGE, 1.0);
+        let mut hy = top + 38.0;
+        for (n, (l, f, rgb)) in lines.iter().enumerate() {
+            if hy + 14.0 > top + card_h {
+                break;
+            }
+            c.text(geo.x(hx0), geo.y(hy), l, *f, *rgb);
+            hy += if n == 0 { 40.0 } else { line_h };
         }
-        c.text(geo.x(hx0), geo.y(hy), l, *f, *rgb);
-        hy += if n == 0 { 40.0 } else { line_h };
-    }
-    {
-        let by = top + card_h + 20.0;
-        let more = (geo.x(hx0 - 20.0), geo.y(by), geo.x(hx1 + 20.0), geo.y(by + 134.0));
-        c.rrect(more, geo.s(22.0), (34, 27, 8), 1.0);
-        c.rring(more, geo.s(22.0), line_t, YELLOW_DIM, 1.0);
-        c.text(geo.x(hx0), geo.y(by + 30.0), "More options", help_strong, TEXT);
-        let mut ty = by + 64.0;
-        for l in ["Resolution, shadows, textures, ray tracing", "and the rest are in the launcher:"] {
-            c.text(geo.x(hx0), geo.y(ty), l, help_font, TEXT);
-            ty += 22.0;
+        {
+            let by = top + card_h + 20.0;
+            let more = (
+                geo.x(hx0 - 20.0),
+                geo.y(by),
+                geo.x(hx1 + 20.0),
+                geo.y(by + 134.0),
+            );
+            c.rrect(more, geo.s(22.0), (34, 27, 8), 1.0);
+            c.rring(more, geo.s(22.0), line_t, YELLOW_DIM, 1.0);
+            c.text(
+                geo.x(hx0),
+                geo.y(by + 30.0),
+                "More options",
+                help_strong,
+                TEXT,
+            );
+            let mut ty = by + 64.0;
+            for l in [
+                "Resolution, shadows, textures, ray tracing",
+                "and the rest are in the launcher:",
+            ] {
+                c.text(geo.x(hx0), geo.y(ty), l, help_font, TEXT);
+                ty += 22.0;
+            }
+            c.text(
+                geo.x(hx0),
+                geo.y(ty + 4.0),
+                "Settings > Advanced settings.",
+                (BODY_FACE, geo.px(17.0), 700),
+                YELLOW,
+            );
         }
-        c.text(geo.x(hx0), geo.y(ty + 4.0), "Settings > Advanced settings.", (BODY_FACE, geo.px(17.0), 700), YELLOW);
-    }
-
     }
 
     // The foot: the keys, the note, the Done button, and the closing key under the panel.
@@ -2447,7 +2686,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     {
         let done = (geo.x(1540.0), geo.y(870.0), geo.x(1690.0), geo.y(914.0));
         c.rrect(done, geo.s(22.0), YELLOW, 1.0);
-        c.text_centred(done.0, done.2, foot_mid, "Done", (HEAD_FACE, geo.px(20.0), 700), ON_YELLOW);
+        c.text_centred(
+            done.0,
+            done.2,
+            foot_mid,
+            "Done",
+            (HEAD_FACE, geo.px(20.0), 700),
+            ON_YELLOW,
+        );
         hits.push((done, Hit::Done));
         c.text_centred(
             px0,
@@ -2478,13 +2724,37 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 26.0;
         }
         let ys = geo.y(640.0);
-        let yes = (geo.x(1080.0), ys - geo.s(22.0), geo.x(1270.0), ys + geo.s(22.0));
-        let no = (geo.x(870.0), ys - geo.s(22.0), geo.x(1060.0), ys + geo.s(22.0));
+        let yes = (
+            geo.x(1080.0),
+            ys - geo.s(22.0),
+            geo.x(1270.0),
+            ys + geo.s(22.0),
+        );
+        let no = (
+            geo.x(870.0),
+            ys - geo.s(22.0),
+            geo.x(1060.0),
+            ys + geo.s(22.0),
+        );
         c.rrect(yes, geo.s(22.0), YELLOW, 1.0);
-        c.text_centred(yes.0, yes.2, ys, &v.words.yes, (HEAD_FACE, geo.px(20.0), 700), ON_YELLOW);
+        c.text_centred(
+            yes.0,
+            yes.2,
+            ys,
+            &v.words.yes,
+            (HEAD_FACE, geo.px(20.0), 700),
+            ON_YELLOW,
+        );
         c.rrect(no, geo.s(22.0), CARD, 1.0);
         c.rring(no, geo.s(22.0), line_t, EDGE, 1.0);
-        c.text_centred(no.0, no.2, ys, &v.words.no, (HEAD_FACE, geo.px(20.0), 700), TEXT);
+        c.text_centred(
+            no.0,
+            no.2,
+            ys,
+            &v.words.no,
+            (HEAD_FACE, geo.px(20.0), 700),
+            TEXT,
+        );
         hits.clear();
         hits.push((yes, Hit::Yes));
         hits.push((no, Hit::No));
@@ -2514,7 +2784,10 @@ mod tests {
     #[test]
     fn graphics_tab_has_the_live_options() {
         let graphics = LAYOUT[0].1;
-        let keys: Vec<&str> = graphics.iter().flat_map(|(_, k)| k.iter().copied()).collect();
+        let keys: Vec<&str> = graphics
+            .iter()
+            .flat_map(|(_, k)| k.iter().copied())
+            .collect();
         for want in [
             "upscaler",
             "upscaler_mode",
@@ -2554,7 +2827,9 @@ mod tests {
     }
 
     fn sample(ask_reset: bool) -> View {
-        let sharp: Vec<String> = (0..=10).map(|i| format!("{:.1}", f64::from(i) / 10.0)).collect();
+        let sharp: Vec<String> = (0..=10)
+            .map(|i| format!("{:.1}", f64::from(i) / 10.0))
+            .collect();
         let sharp: Vec<&str> = sharp.iter().map(String::as_str).collect();
         View {
             controls: None,
@@ -2662,7 +2937,10 @@ mod tests {
         let held = HITS.lock().unwrap_or_else(|e| e.into_inner());
         let h = held.as_ref().expect("painted");
         let ((x0, y0, x1, y1), _) = h.areas.iter().find(|a| a.1 == hit).expect("area");
-        (((x0 + x1) / 2.0) / h.w as f32, ((y0 + y1) / 2.0) / h.h as f32)
+        (
+            ((x0 + x1) / 2.0) / h.w as f32,
+            ((y0 + y1) / 2.0) / h.h as f32,
+        )
     }
 
     #[test]
@@ -2722,7 +3000,10 @@ mod tests {
             for _ in 0..5 {
                 let _ = paint(&v, size.0, size.1).unwrap();
             }
-            println!("paint {name}: {:.1} ms each", t0.elapsed().as_secs_f64() * 1000.0 / 5.0);
+            println!(
+                "paint {name}: {:.1} ms each",
+                t0.elapsed().as_secs_f64() * 1000.0 / 5.0
+            );
         }
     }
 

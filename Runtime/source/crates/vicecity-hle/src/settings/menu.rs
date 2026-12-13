@@ -624,6 +624,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
+    super::look::cancel();
     overlay::hide();
 }
 

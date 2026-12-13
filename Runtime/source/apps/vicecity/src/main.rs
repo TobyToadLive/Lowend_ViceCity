@@ -9,7 +9,6 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
-mod window_icon;
 mod host_name;
 mod hud_virtual;
 mod inspect;
@@ -23,6 +22,7 @@ mod shader;
 mod stream_limits;
 mod subrender;
 mod translate;
+mod window_icon;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -222,7 +222,11 @@ fn main() -> Result<()> {
     // this program) instead of printing the command list and closing.
     if std::env::args_os().len() == 1
         && let Ok(exe) = std::env::current_exe()
-        && let Some(play) = exe.parent().and_then(|d| d.parent()).map(|d| d.join("launcher").join("play.ps1")).filter(|p| p.exists())
+        && let Some(play) = exe
+            .parent()
+            .and_then(|d| d.parent())
+            .map(|d| d.join("launcher").join("play.ps1"))
+            .filter(|p| p.exists())
     {
         let status = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])

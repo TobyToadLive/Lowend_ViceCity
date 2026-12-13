@@ -136,7 +136,7 @@ fn ready(upscaler: u32) -> bool {
     }
 }
 
-fn name(upscaler: u32) -> &'static str {
+pub(crate) fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",

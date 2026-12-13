@@ -25,7 +25,15 @@ fn make(want: u32) -> Option<isize> {
     let data = entry(ICO, want)?;
     // SAFETY: the bytes of one `.ico` image; the handle lives for the whole run.
     let icon = unsafe {
-        CreateIconFromResourceEx(data.as_ptr(), data.len() as u32, 1, 0x0003_0000, want as i32, want as i32, 0)
+        CreateIconFromResourceEx(
+            data.as_ptr(),
+            data.len() as u32,
+            1,
+            0x0003_0000,
+            want as i32,
+            want as i32,
+            0,
+        )
     };
     (!icon.is_null()).then_some(icon as isize)
 }

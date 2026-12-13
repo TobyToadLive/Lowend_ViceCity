@@ -27,6 +27,8 @@ pub(crate) enum Face {
     #[default]
     Plain,
     Names,
+    /// Segoe UI at the weight asked (the performance panels' own, as drawn in the design pictures).
+    Segoe,
 }
 
 impl Face {
@@ -35,6 +37,7 @@ impl Face {
         match self {
             Face::Plain => "Verdana",
             Face::Names => "Bahnschrift SemiBold Condensed",
+            Face::Segoe => "Segoe UI",
         }
     }
 }
@@ -58,7 +61,16 @@ impl Canvas {
 
     /// A filled rounded rectangle (corners of radius `r`, edges smoothed) of `color` at `alpha`.
     #[allow(clippy::too_many_arguments)]
-    pub fn rrect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, color: [u8; 3], alpha: f32) {
+    pub fn rrect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let r = r.min(hw).min(hh);
@@ -70,6 +82,61 @@ impl Canvas {
                 self.put(x, y, color, alpha * cover);
             }
         }
+    }
+
+    /// The face a text of `weight` is drawn in: the panels' own (Segoe UI) as chosen, else the settings menu's (figures and
+    /// headings in Bahnschrift, the rest in Verdana).
+    fn face_for(&self, weight: i32) -> Face {
+        if self.face == Face::Segoe {
+            Face::Segoe
+        } else if weight >= 600 {
+            Face::Names
+        } else {
+            self.face
+        }
+    }
+
+    /// A rounded rectangle's outline `edge` wide inside the box, in `color`, the inside left as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outline(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        edge: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+        let r = r.min(hw).min(hh);
+        for y in (y0.floor() as i32)..(y1.ceil() as i32) {
+            for x in (x0.floor() as i32)..(x1.ceil() as i32) {
+                let dx = ((x as f32 + 0.5 - cx).abs() - (hw - r)).max(0.0);
+                let dy = ((y as f32 + 0.5 - cy).abs() - (hh - r)).max(0.0);
+                let d = dx.hypot(dy) - r; // negative inside
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (0.5 + d + edge).clamp(0.0, 1.0);
+                self.put(x, y, color, alpha * outer * inner);
+            }
+        }
+    }
+
+    /// The width a text of `size` and `weight` takes.
+    pub fn width(&mut self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k && self.face != Face::Segoe {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(self.face_for(weight));
+            g.cached(size, weight, text).map_or(0.0, |f| f.0 as f32)
+        })
     }
 
     /// `color` at `alpha` over what is there, at one pixel.
@@ -102,7 +169,7 @@ impl Canvas {
         text: &str,
     ) -> f32 {
         // (Bahnschrift's condensed figures look smaller than Verdana's labels at one size.)
-        let size = if weight >= 600 && size <= 18.0 * self.k {
+        let size = if weight >= 600 && size <= 18.0 * self.k && self.face != Face::Segoe {
             size * FIGURES
         } else {
             size
@@ -111,11 +178,7 @@ impl Canvas {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
             // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
-                Face::Names
-            } else {
-                self.face
-            });
+            g.choose(self.face_for(weight));
             g.cached(size, weight, text)
         }) else {
             return 0.0;
@@ -126,11 +189,7 @@ impl Canvas {
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
-            Face::Names
-        } else {
-            self.face
-        }) {
+        let lower = if narrow_here(self.face_for(weight)) {
             size * 0.08
         } else {
             0.0
@@ -167,7 +226,7 @@ impl Canvas {
 
 /// Whether this thread's GDI draws `face` in one of Bahnschrift's.
 fn narrow_here(face: Face) -> bool {
-    face != Face::Plain
+    face == Face::Names
         && GDI.with(|g| {
             g.borrow()
                 .as_ref()

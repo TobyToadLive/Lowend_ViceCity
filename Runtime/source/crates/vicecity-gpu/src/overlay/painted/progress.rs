@@ -2,7 +2,10 @@
 //! 75 %, the words on the left and the count on the right, a thin line under them filling as it goes.
 
 use super::canvas::{Align, Canvas};
-use super::small;
+/// Reference units to pixels for a screen `height` high (the layouts are drawn for 941 pixels).
+fn scale(height: u32) -> f32 {
+    (height as f32 / 941.0).max(0.5)
+}
 
 const YELLOW: [u8; 3] = [255, 176, 0];
 const WHITE: [u8; 3] = [255, 255, 255];
@@ -10,7 +13,7 @@ const WHITE: [u8; 3] = [255, 255, 255];
 /// The bar for `title`, `count` and a `fraction` (0 to 1) done, for a screen `height` high: its size and its
 /// premultiplied pixels.
 pub(super) fn paint(title: &str, count: &str, fraction: f32, height: u32) -> (u32, u32, Vec<u8>) {
-    let k = small::scale(height) * super::super::panels::scale();
+    let k = scale(height) * super::super::panels::scale();
     let (pad, gap, size) = (14.0 * k, 22.0 * k, 15.0 * k);
     // The widths first, on a scratch picture.
     let mut scratch = Canvas::new((1400.0 * k) as u32, (40.0 * k) as u32);
@@ -23,8 +26,22 @@ pub(super) fn paint(title: &str, count: &str, fraction: f32, height: u32) -> (u3
     c.k = k;
     c.rrect(0.0, 0.0, w as f32, h as f32, 12.0 * k, [0, 0, 0], 0.75);
     c.text(pad, 8.0 * k, size, 400, WHITE, 1.0, Align::Left, title);
-    c.text(w as f32 - pad - cw, 8.0 * k, size, 600, YELLOW, 1.0, Align::Left, count);
-    let (x0, x1, y0, y1) = (pad, w as f32 - pad, h as f32 - 13.0 * k, h as f32 - 10.0 * k);
+    c.text(
+        w as f32 - pad - cw,
+        8.0 * k,
+        size,
+        600,
+        YELLOW,
+        1.0,
+        Align::Left,
+        count,
+    );
+    let (x0, x1, y0, y1) = (
+        pad,
+        w as f32 - pad,
+        h as f32 - 13.0 * k,
+        h as f32 - 10.0 * k,
+    );
     c.rrect(x0, y0, x1, y1, 1.5 * k, WHITE, 0.18);
     let done = x0 + (x1 - x0) * fraction.clamp(0.0, 1.0);
     if done - x0 > 1.0 {
@@ -51,7 +68,9 @@ mod tests {
     #[test]
     #[ignore = "writes a picture"]
     fn bar_picture() {
-        let Some(path) = std::env::var_os("VICECITY_BAR_SHOT") else { return };
+        let Some(path) = std::env::var_os("VICECITY_BAR_SHOT") else {
+            return;
+        };
         let (w, h, px) = paint("Loading cached pipelines", "57899 / 83687", 0.69, 1080);
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px.chunks_exact(4) {

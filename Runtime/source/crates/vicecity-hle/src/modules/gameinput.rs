@@ -459,7 +459,6 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`vicecity_gpu::capture::key`); F8, while the pass recorder is on
 /// (`vicecity_gpu::passrec`), starts or stops its continuous recording. The

@@ -197,4 +197,5 @@ mod tests {
                 "expected {folder} inside the repo to be refused: {path:?}"
             );
         }
-    }}
+    }
+}

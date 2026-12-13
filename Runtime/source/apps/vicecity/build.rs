@@ -43,7 +43,8 @@ fn main() {
         let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let ico = manifest.join("../../../Icons/ViceCity.ico");
         println!("cargo:rerun-if-changed={}", ico.display());
-        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("window_icon.ico");
+        let out =
+            std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("window_icon.ico");
         std::fs::write(&out, std::fs::read(&ico).unwrap_or_default()).unwrap();
         // The same icon as the program file's own icon (Explorer, shortcuts): a resource file made with the
         // Windows SDK's rc.exe when the SDK and the icon are there; skipped otherwise.
@@ -52,7 +53,14 @@ fn main() {
         {
             let dir = out.parent().unwrap();
             let rc = dir.join("icon.rc");
-            std::fs::write(&rc, format!("1 ICON \"{}\"\r\n", out.display().to_string().replace('\\', "/"))).unwrap();
+            std::fs::write(
+                &rc,
+                format!(
+                    "1 ICON \"{}\"\r\n",
+                    out.display().to_string().replace('\\', "/")
+                ),
+            )
+            .unwrap();
             let kits = std::path::PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
             let mut versions: Vec<_> = std::fs::read_dir(&kits)
                 .into_iter()
@@ -73,7 +81,9 @@ fn main() {
                 if ok {
                     println!("cargo:rustc-link-arg-bins={}", res.display());
                 } else {
-                    println!("cargo:warning=rc.exe failed: the program file keeps the default icon");
+                    println!(
+                        "cargo:warning=rc.exe failed: the program file keeps the default icon"
+                    );
                 }
             }
         }

@@ -150,7 +150,10 @@ fn corner_of(value: &str) -> u8 {
 }
 
 fn opacity_of(value: &str) -> u8 {
-    value.trim().parse::<u32>().map_or(100, |p| p.min(100) as u8)
+    value
+        .trim()
+        .parse::<u32>()
+        .map_or(100, |p| p.min(100) as u8)
 }
 
 fn off(value: &str) -> bool {

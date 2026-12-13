@@ -21080,7 +21080,10 @@ pub fn brand_window(hwnd: *mut std::ffi::c_void) {
         return;
     }
     let hwnd = HWND(hwnd);
-    let name: Vec<u16> = WINDOW_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = WINDOW_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     // SAFETY: a window handle and a NUL-terminated name.
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(name.as_ptr()));
@@ -21089,8 +21092,18 @@ pub fn brand_window(hwnd: *mut std::ffi::c_void) {
     if let Some((big, small)) = icons {
         // SAFETY: icon handles made by the program and never freed.
         unsafe {
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big)));
-            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small)));
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small)),
+            );
         }
     }
 }

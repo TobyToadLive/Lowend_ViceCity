@@ -128,7 +128,11 @@ fn short(p: mouse::Profile) -> &'static str {
 }
 
 fn plain_label(meta: &mouse::ControlMeta) -> String {
-    meta.label.split(" (").next().unwrap_or(meta.label).to_owned()
+    meta.label
+        .split(" (")
+        .next()
+        .unwrap_or(meta.label)
+        .to_owned()
 }
 
 pub(super) fn view(s: &State) -> Controls {
@@ -159,7 +163,10 @@ pub(super) fn view(s: &State) -> Controls {
                     .collect::<Vec<_>>()
                     .join(" ")
             } else {
-                mouse::binding_names(key).first().cloned().unwrap_or_default()
+                mouse::binding_names(key)
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
             },
         })
         .collect();
@@ -171,7 +178,10 @@ pub(super) fn view(s: &State) -> Controls {
             .iter()
             .position(|&p| p == mouse::profile())
             .unwrap_or(0),
-        profiles: mouse::Profile::ALL.iter().map(|&p| short(p).to_owned()).collect(),
+        profiles: mouse::Profile::ALL
+            .iter()
+            .map(|&p| short(p).to_owned())
+            .collect(),
         rows,
         cards,
         cursor: s.menu.look.bind.min(count.saturating_sub(1)),
@@ -301,7 +311,11 @@ pub(super) fn act(s: &mut State, act: u32, tab: usize, tabs: usize) {
         let slot = if pad { 0 } else { s.menu.look.slot };
         if let Some(c) = control_of(pad, cur) {
             let done = mouse::set_slot(mouse::CONTROLS[c].key, slot, None).map(|x| x.1);
-            say(s, done, &format!("{} cleared", plain_label(&mouse::CONTROLS[c])));
+            say(
+                s,
+                done,
+                &format!("{} cleared", plain_label(&mouse::CONTROLS[c])),
+            );
         }
     } else if act & BACK != 0 {
         menu::close(s);
@@ -341,12 +355,41 @@ pub(super) fn paint(
     // The first line: the view, the profile, Reset.
     let mid = geo.y(180.0);
     let views = ["Keyboard & mouse".to_owned(), "Gamepad".to_owned()];
-    let _ = segments(c, geo, hits, ROW_SUB, geo.x(232.0), mid, geo.s(440.0), &views, usize::from(ctl.pad), false, None);
+    let _ = segments(
+        c,
+        geo,
+        hits,
+        ROW_SUB,
+        geo.x(232.0),
+        mid,
+        geo.s(440.0),
+        &views,
+        usize::from(ctl.pad),
+        false,
+        None,
+    );
     if !ctl.pad {
         c.text(geo.x(712.0), mid, "Profile", body, DIM);
-        let _ = segments(c, geo, hits, ROW_PROFILE, geo.x(790.0), mid, geo.s(420.0), &ctl.profiles, ctl.profile, false, None);
+        let _ = segments(
+            c,
+            geo,
+            hits,
+            ROW_PROFILE,
+            geo.x(790.0),
+            mid,
+            geo.s(420.0),
+            &ctl.profiles,
+            ctl.profile,
+            false,
+            None,
+        );
     }
-    let reset = (geo.x(1560.0), mid - geo.s(22.0), geo.x(1690.0), mid + geo.s(22.0));
+    let reset = (
+        geo.x(1560.0),
+        mid - geo.s(22.0),
+        geo.x(1690.0),
+        mid + geo.s(22.0),
+    );
     c.rrect(reset, geo.s(22.0), CARD, 1.0);
     c.rring(reset, geo.s(22.0), line_t, EDGE, 1.0);
     c.text_centred(reset.0, reset.2, mid, "Reset", body, TEXT);
@@ -355,7 +398,14 @@ pub(super) fn paint(
     if ctl.pad {
         paint_pad(c, geo, ctl, hits);
     } else {
-        paint_keys(c, geo, ctl, hits, sliders, (body, small, strong, label_font, head, bold));
+        paint_keys(
+            c,
+            geo,
+            ctl,
+            hits,
+            sliders,
+            (body, small, strong, label_font, head, bold),
+        );
     }
 }
 
@@ -372,8 +422,22 @@ fn paint_keys(
     let line_t = geo.s(1.5).max(1.0);
     // The table.
     c.text(geo.x(246.0), geo.y(238.0), "Action", small, DIM);
-    c.text_centred(geo.x(530.0), geo.x(700.0), geo.y(238.0), "Main key", small, DIM);
-    c.text_centred(geo.x(714.0), geo.x(884.0), geo.y(238.0), "Second key", small, DIM);
+    c.text_centred(
+        geo.x(530.0),
+        geo.x(700.0),
+        geo.y(238.0),
+        "Main key",
+        small,
+        DIM,
+    );
+    c.text_centred(
+        geo.x(714.0),
+        geo.x(884.0),
+        geo.y(238.0),
+        "Second key",
+        small,
+        DIM,
+    );
     if ctl.rows.len() > VISIBLE {
         for (i, glyph) in ["\u{25B2}", "\u{25BC}"].iter().enumerate() {
             let x0 = 904.0 + 34.0 * i as f32;
@@ -398,7 +462,11 @@ fn paint_keys(
         c.text(geo.x(254.0), mid, &label, label_font, TEXT);
         let control = control_of(false, j);
         for slot in 0..2 {
-            let (x0, x1) = if slot == 0 { (530.0, 700.0) } else { (714.0, 884.0) };
+            let (x0, x1) = if slot == 0 {
+                (530.0, 700.0)
+            } else {
+                (714.0, 884.0)
+            };
             let r = (geo.x(x0), a + geo.s(3.0), geo.x(x1), b - geo.s(3.0));
             if control.is_some() && ctl.waiting == control.map(|c| (c, slot)) {
                 c.rrect(r, geo.s(18.0), YELLOW, 1.0);
@@ -423,29 +491,96 @@ fn paint_keys(
     let (x0, x1) = (geo.x(1250.0), geo.x(1540.0));
     let th = geo.s(8.0);
     let frac = ctl.sens.0 as f32 / (ctl.sens.1.max(2) - 1) as f32;
-    c.rrect((x0, mid - th / 2.0, x1, mid + th / 2.0), th / 2.0, EDGE, 1.0);
-    c.rrect((x0, mid - th / 2.0, x0 + (x1 - x0) * frac, mid + th / 2.0), th / 2.0, YELLOW, 1.0);
+    c.rrect(
+        (x0, mid - th / 2.0, x1, mid + th / 2.0),
+        th / 2.0,
+        EDGE,
+        1.0,
+    );
+    c.rrect(
+        (x0, mid - th / 2.0, x0 + (x1 - x0) * frac, mid + th / 2.0),
+        th / 2.0,
+        YELLOW,
+        1.0,
+    );
     c.disc(x0 + (x1 - x0) * frac, mid, geo.s(11.0), TEXT);
     c.text(geo.x(1566.0), mid, &ctl.sens.2, strong, TEXT);
     let r = geo.s(11.0);
-    hits.push(((x0 - r, mid - geo.s(20.0), x1 + r, mid + geo.s(20.0)), Hit::Slider(ROW_SENS)));
+    hits.push((
+        (x0 - r, mid - geo.s(20.0), x1 + r, mid + geo.s(20.0)),
+        Hit::Slider(ROW_SENS),
+    ));
     sliders.push((ROW_SENS, x0, x1));
     let off_on = ["Off".to_owned(), "On".to_owned()];
     let mid = geo.y(386.0);
     c.text(geo.x(1020.0), mid, "Invert Y axis", label_font, TEXT);
-    let _ = segments(c, geo, hits, ROW_INVERT, geo.x(1250.0), mid, geo.s(300.0), &off_on, usize::from(ctl.invert_y), false, None);
+    let _ = segments(
+        c,
+        geo,
+        hits,
+        ROW_INVERT,
+        geo.x(1250.0),
+        mid,
+        geo.s(300.0),
+        &off_on,
+        usize::from(ctl.invert_y),
+        false,
+        None,
+    );
     let mid = geo.y(450.0);
-    c.text(geo.x(1020.0), mid, "Driving with the keyboard", label_font, TEXT);
-    let _ = segments(c, geo, hits, ROW_DRIVE, geo.x(1330.0), mid, geo.s(300.0), &off_on, usize::from(ctl.drive), false, None);
-    c.text(geo.x(1020.0), geo.y(510.0), "Up to two keys or mouse buttons per action.", small, DIM);
+    c.text(
+        geo.x(1020.0),
+        mid,
+        "Driving with the keyboard",
+        label_font,
+        TEXT,
+    );
+    let _ = segments(
+        c,
+        geo,
+        hits,
+        ROW_DRIVE,
+        geo.x(1330.0),
+        mid,
+        geo.s(300.0),
+        &off_on,
+        usize::from(ctl.drive),
+        false,
+        None,
+    );
+    c.text(
+        geo.x(1020.0),
+        geo.y(510.0),
+        "Up to two keys or mouse buttons per action.",
+        small,
+        DIM,
+    );
 
     // How to change a key.
     let more = (geo.x(990.0), geo.y(560.0), geo.x(1690.0), geo.y(700.0));
     c.rrect(more, geo.s(22.0), (34, 27, 8), 1.0);
     c.rring(more, geo.s(22.0), line_t, YELLOW_DIM, 1.0);
-    c.text(geo.x(1020.0), geo.y(592.0), "How to change a key", strong, TEXT);
-    c.text(geo.x(1020.0), geo.y(626.0), "Click a key button, then press the new key.", small, TEXT);
-    c.text(geo.x(1020.0), geo.y(650.0), "Esc cancels, Delete clears.", small, TEXT);
+    c.text(
+        geo.x(1020.0),
+        geo.y(592.0),
+        "How to change a key",
+        strong,
+        TEXT,
+    );
+    c.text(
+        geo.x(1020.0),
+        geo.y(626.0),
+        "Click a key button, then press the new key.",
+        small,
+        TEXT,
+    );
+    c.text(
+        geo.x(1020.0),
+        geo.y(650.0),
+        "Esc cancels, Delete clears.",
+        small,
+        TEXT,
+    );
     let said = if ctl.note.is_empty() {
         "A change is saved at once to controls.ini.".to_owned()
     } else {
@@ -470,26 +605,80 @@ fn paint_pad(
     // The pad, drawn in the middle.
     let body_box = (geo.x(660.0), geo.y(410.0), geo.x(1260.0), geo.y(740.0));
     c.rring(body_box, geo.s(150.0), line_t * 1.4, (190, 190, 190), 0.9);
-    for r in [(724.0, 331.0, 840.0, 366.0), (701.0, 380.0, 851.0, 408.0), (1080.0, 331.0, 1196.0, 366.0), (1069.0, 380.0, 1219.0, 408.0)] {
-        c.rring((geo.x(r.0), geo.y(r.1), geo.x(r.2), geo.y(r.3)), geo.s(15.0), line_t * 1.3, (190, 190, 190), 0.9);
+    for r in [
+        (724.0, 331.0, 840.0, 366.0),
+        (701.0, 380.0, 851.0, 408.0),
+        (1080.0, 331.0, 1196.0, 366.0),
+        (1069.0, 380.0, 1219.0, 408.0),
+    ] {
+        c.rring(
+            (geo.x(r.0), geo.y(r.1), geo.x(r.2), geo.y(r.3)),
+            geo.s(15.0),
+            line_t * 1.3,
+            (190, 190, 190),
+            0.9,
+        );
     }
     for (cx, cy) in [(840.0, 505.0), (1032.0, 597.0)] {
-        c.ring(geo.x(cx), geo.y(cy), geo.s(52.0), line_t * 1.3, (190, 190, 190));
+        c.ring(
+            geo.x(cx),
+            geo.y(cy),
+            geo.s(52.0),
+            line_t * 1.3,
+            (190, 190, 190),
+        );
         c.ring(geo.x(cx), geo.y(cy), geo.s(26.0), line_t, (120, 120, 120));
     }
-    c.rring((geo.x(858.0), geo.y(590.0), geo.x(918.0), geo.y(606.0)), geo.s(4.0), line_t, (190, 190, 190), 1.0);
-    c.rring((geo.x(880.0), geo.y(568.0), geo.x(896.0), geo.y(628.0)), geo.s(4.0), line_t, (190, 190, 190), 1.0);
+    c.rring(
+        (geo.x(858.0), geo.y(590.0), geo.x(918.0), geo.y(606.0)),
+        geo.s(4.0),
+        line_t,
+        (190, 190, 190),
+        1.0,
+    );
+    c.rring(
+        (geo.x(880.0), geo.y(568.0), geo.x(896.0), geo.y(628.0)),
+        geo.s(4.0),
+        line_t,
+        (190, 190, 190),
+        1.0,
+    );
     for (cx, cy, letter, rgb) in [
         (1109.0, 452.0, "Y", FACE_YELLOW),
         (1054.0, 503.0, "X", FACE_BLUE),
         (1165.0, 503.0, "B", FACE_RED),
         (1109.0, 556.0, "A", FACE_GREEN),
     ] {
-        c.ring(geo.x(cx), geo.y(cy), geo.s(22.0), line_t * 1.3, (190, 190, 190));
-        c.text_centred(geo.x(cx - 20.0), geo.x(cx + 20.0), geo.y(cy), letter, (HEAD_FACE, geo.px(22.0), 700), rgb);
+        c.ring(
+            geo.x(cx),
+            geo.y(cy),
+            geo.s(22.0),
+            line_t * 1.3,
+            (190, 190, 190),
+        );
+        c.text_centred(
+            geo.x(cx - 20.0),
+            geo.x(cx + 20.0),
+            geo.y(cy),
+            letter,
+            (HEAD_FACE, geo.px(22.0), 700),
+            rgb,
+        );
     }
-    c.ring(geo.x(927.0), geo.y(497.0), geo.s(12.0), line_t, (190, 190, 190));
-    c.ring(geo.x(999.0), geo.y(497.0), geo.s(12.0), line_t, (190, 190, 190));
+    c.ring(
+        geo.x(927.0),
+        geo.y(497.0),
+        geo.s(12.0),
+        line_t,
+        (190, 190, 190),
+    );
+    c.ring(
+        geo.x(999.0),
+        geo.y(497.0),
+        geo.s(12.0),
+        line_t,
+        (190, 190, 190),
+    );
     c.disc(geo.x(960.0), geo.y(468.0), geo.s(18.0), (110, 110, 110));
 
     // Where each card's line ends on the pad, in the cards' order.
@@ -521,25 +710,74 @@ fn paint_pad(
         let control = control_of(true, i);
         let waiting = control.is_some() && ctl.waiting == control.map(|c| (c, 0));
         let here = ctl.cursor == i;
-        c.rrect(plate, geo.s(16.0), if waiting { (34, 27, 8) } else { CARD }, 1.0);
-        c.rring(plate, geo.s(16.0), line_t, if waiting || here { YELLOW_DIM } else { EDGE }, 1.0);
+        c.rrect(
+            plate,
+            geo.s(16.0),
+            if waiting { (34, 27, 8) } else { CARD },
+            1.0,
+        );
+        c.rring(
+            plate,
+            geo.s(16.0),
+            line_t,
+            if waiting || here { YELLOW_DIM } else { EDGE },
+            1.0,
+        );
         let edge_x = if right { geo.x(x0) } else { geo.x(x0 + 350.0) };
-        let elbow = if right { geo.x(x0 - 60.0) } else { geo.x(x0 + 410.0) };
+        let elbow = if right {
+            geo.x(x0 - 60.0)
+        } else {
+            geo.x(x0 + 410.0)
+        };
         c.line((edge_x, mid), (elbow, mid), line_t, wire);
         c.line((elbow, mid), (geo.x(AT[i].0), geo.y(AT[i].1)), line_t, wire);
         c.disc(geo.x(AT[i].0), geo.y(AT[i].1), geo.s(3.5), (200, 200, 200));
         // (The badge: at the left end, and at the right end in the right column, as in the design.)
-        let bx = if right { geo.x(x0 + 350.0 - 29.0) } else { geo.x(x0 + 29.0) };
+        let bx = if right {
+            geo.x(x0 + 350.0 - 29.0)
+        } else {
+            geo.x(x0 + 29.0)
+        };
         c.ring(bx, mid, geo.s(18.0), line_t, (150, 150, 150));
-        c.text_centred(bx - geo.s(18.0), bx + geo.s(18.0), mid, card.badge, bold, TEXT);
-        let tx = if right { geo.x(x0 + 18.0) } else { geo.x(x0 + 62.0) };
+        c.text_centred(
+            bx - geo.s(18.0),
+            bx + geo.s(18.0),
+            mid,
+            card.badge,
+            bold,
+            TEXT,
+        );
+        let tx = if right {
+            geo.x(x0 + 18.0)
+        } else {
+            geo.x(x0 + 62.0)
+        };
         let name = c.fitted(card.name, name_font, geo.s(165.0));
         c.text(tx, mid - geo.s(11.0), &name, name_font, TEXT);
-        let key = if waiting { "Press a key\u{2026}" } else { card.key.as_str() };
-        c.text(tx, mid + geo.s(13.0), key, small, if waiting { YELLOW } else { DIM });
+        let key = if waiting {
+            "Press a key\u{2026}"
+        } else {
+            card.key.as_str()
+        };
+        c.text(
+            tx,
+            mid + geo.s(13.0),
+            key,
+            small,
+            if waiting { YELLOW } else { DIM },
+        );
         if card.changes {
-            let (bx0, bw) = if right { (x0 + 200.0, 92.0) } else { (x0 + 236.0, 100.0) };
-            let r = (geo.x(bx0), mid - geo.s(18.0), geo.x(bx0 + bw), mid + geo.s(18.0));
+            let (bx0, bw) = if right {
+                (x0 + 200.0, 92.0)
+            } else {
+                (x0 + 236.0, 100.0)
+            };
+            let r = (
+                geo.x(bx0),
+                mid - geo.s(18.0),
+                geo.x(bx0 + bw),
+                mid + geo.s(18.0),
+            );
             if waiting {
                 c.rrect(r, geo.s(18.0), YELLOW, 1.0);
                 c.text_centred(r.0, r.2, mid, "\u{2026}", bold, ON_YELLOW);
@@ -567,7 +805,10 @@ fn paint_pad(
 #[cfg(test)]
 pub(super) fn sample(pad: bool) -> Controls {
     let key = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
-    let names = ["W", "S", "A", "D", "Ctrl", "Shift", "Space", "R", "F", "E", "Tab", "Q", "Z", "X", "C", "CapsLock", "V", "Esc", "Space", "Up", "Down", "Left", "Right", "Alt"];
+    let names = [
+        "W", "S", "A", "D", "Ctrl", "Shift", "Space", "R", "F", "E", "Tab", "Q", "Z", "X", "C",
+        "CapsLock", "V", "Esc", "Space", "Up", "Down", "Left", "Right", "Alt",
+    ];
     Controls {
         pad,
         profile: 2,
@@ -577,13 +818,22 @@ pub(super) fn sample(pad: bool) -> Controls {
             .enumerate()
             .map(|(i, k)| BindLine {
                 label: plain_label(&mouse::CONTROLS[control_index(k).unwrap()]),
-                keys: if i % 3 == 0 { key(names[i], "Mouse3") } else { key(names[i], "") },
+                keys: if i % 3 == 0 {
+                    key(names[i], "Mouse3")
+                } else {
+                    key(names[i], "")
+                },
             })
             .collect(),
         cards: CARDS
             .iter()
             .enumerate()
-            .map(|(i, c)| Card { badge: c.1, name: c.2, key: names[i].to_owned(), changes: !c.0.is_empty() })
+            .map(|(i, c)| Card {
+                badge: c.1,
+                name: c.2,
+                key: names[i].to_owned(),
+                changes: !c.0.is_empty(),
+            })
             .collect(),
         cursor: 3,
         slot: 0,

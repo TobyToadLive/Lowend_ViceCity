@@ -782,7 +782,12 @@ pub fn load(path: PathBuf) {
     for o in &mut opts {
         if matches!(
             o.def.key,
-            "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "frame_generation" | "frame_generator" | "reflex"
+            "upscaler"
+                | "upscaler_mode"
+                | "upscaler_sharpening"
+                | "frame_generation"
+                | "frame_generator"
+                | "reflex"
         ) && let Some((_, v)) = o.env.take()
         {
             o.wanted = o.def.choices.iter().position(|c| c.value == v);

@@ -65,8 +65,6 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
-
-
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
@@ -142,6 +140,12 @@ pub(crate) fn presented() {
 /// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The card's busy share of the last second, in percent (none while not known).
+pub(super) fn gpu_busy() -> Option<f32> {
+    let b = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    (!b.is_nan()).then_some(b)
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
@@ -256,9 +260,9 @@ mod sampler {
         if size == Size::Off {
             return;
         }
-        if size == Size::Compact {
-            // (The compact panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+        // (Both panels are painted: the record is `painted`'s.)
+        super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+        if true {
             return;
         }
         let mut held = lock();

@@ -144,8 +144,9 @@ mod writers;
 
 pub use host::hardware_adapters;
 pub use host::{
-    WindowMessageHandler, WINDOW_NAME, alt_enter, brand_window, set_window_icons, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WINDOW_NAME, WindowMessageHandler, alt_enter, brand_window, dispatch_presenter_message,
+    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    set_borderless, set_window_icons,
 };
 pub use hostmem::title_wc_heap;
 pub use output_mode::{set_default_present_cap, set_present_size};
