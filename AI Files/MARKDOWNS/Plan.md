@@ -17,7 +17,7 @@ inside `<ROOT>`. (Until the final GitHub step they are not pushed to the main re
 ## 1. Goal and definition of done
 
 Run the Xbox Series title natively on Windows through the **ViceCity runtime** (this project; formerly
-"larp"/"VIctory", built on the LarpCity runtime) on **both** cards, each tested separately:
+"larp"/"VIctory", a joint recompilation runtime of the community's efforts and the owner's own work) on **both** cards, each tested separately:
 
 | Card | Role |
 |---|---|

@@ -6,7 +6,7 @@ the Xbox system API and the D3D12.X GPU commands onto host D3D12, and works on N
 hardware (RTX 3050 and GTX 1650 are the tested cards). It is not a general emulator and it contains NO game files:
 you need your own copy of the game.
 
-Built on the LarpCity runtime (GPL-3.0-or-later). See "Credits.txt" in this folder and Runtime\source\LICENSE.
+A joint recompilation runtime: the community's efforts (LarpCity, Vodka, Victory and others) together with the owner's own work. The LarpCity base is GPL-3.0-or-later, so this whole project is too. See "Credits.txt" in this folder and Runtime\source\LICENSE.
 
 
 WHAT YOU NEED
@@ -33,6 +33,14 @@ INSTALLING (four downloads on the repository's Releases page; they all hold the 
  D. ViceCity-Mac-<version>.zip         Mac package (EXPERIMENTAL, not tested on a real Mac yet, Apple silicon): unzip it, run
                                        "bash install.command"; it uses Apple's Game Porting Toolkit or CrossOver. INSTALL.txt inside.
  All four downloads are on the repository's Releases page; every file is listed in SHA256SUMS.txt.
+
+
+UPDATING
+--------
+ The launcher's home screen has a "Check for updates" button (it also looks once when it opens). When a newer version is out it turns into "Update now":
+ it downloads the new package from the Releases page, checks it against its SHA-256 checksum, closes itself, puts the new files in place and opens again.
+ Your profiles, settings, saves, caches and game files are never touched, and there is no need to uninstall or reinstall. Close the game first. If the repository
+ is private or you are offline it says so and changes nothing; then install the newer version from the Releases page by hand. (A copy cloned with git updates with git instead.)
 
 
 FIRST START

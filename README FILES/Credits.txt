@@ -2,7 +2,8 @@ VICECITY - credits
 ==================
 
 Base
- - LarpCity runtime ("larp", https://git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later. ViceCity is built on it; its LICENSE
+ - LarpCity runtime ("larp", https://git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later. ViceCity is a joint recompilation runtime: it combines the community's efforts
+   (this base, Vodka, Victory and the others named below) with the owner's own work. The LarpCity LICENSE
    (Runtime\source\LICENSE, and LICENSE at the root of this repository) and this credit must stay.
 
 Ideas and reference code studied (read, and in places ported by hand; each project's own licence applies)

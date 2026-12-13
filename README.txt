@@ -8,6 +8,6 @@ A native Windows runtime for an Xbox Series (Scarlett) title. It runs the title'
   PLAY        README FILES\README - Players.txt
   DEVELOP     README FILES\README - Developers.txt  (also how to work on it with an AI assistant)
   CREDITS     README FILES\Credits.txt
-  LICENCE     GPL-3.0-or-later (LICENSE). Built on the LarpCity runtime; the source is this repository.
+  LICENCE     GPL-3.0-or-later (LICENSE). A joint recompilation runtime: the community's efforts (LarpCity, Vodka, Victory and others) together with the owner's own work. The source is this repository.
 
 Status: first release, private. Linux and Mac installers are experimental and untested.

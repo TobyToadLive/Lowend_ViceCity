@@ -982,6 +982,8 @@ function Do-Update {
     if ($r.Ok) { $script:updateShown = $false; $pnlUpdate.Visible = $false; $pnlUpdate.Tag = 'noteB' }
     Show-Message $r.Message
     Update-SettingsTiles; Update-HomeNote
+    # a release update is put in place by update-apply.ps1 once this window is closed (it opens the launcher again)
+    if ($r.Restart) { $form.Close() }
 }
 
 # --- pages

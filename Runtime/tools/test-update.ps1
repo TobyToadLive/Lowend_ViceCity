@@ -56,6 +56,50 @@ try {
     # Invoke-VcGit never asks: a command that would wait is cut off
     $t = Invoke-VcGit $a @('fetch', 'https://127.0.0.1:9/x.git') 15000
     Check 'a failing git call returns an exit code instead of hanging' ($t.Exit -ne 0) $true
+
+    # ---- RELEASE MODE: a copy from the installer or the portable zip (no .git, Runtime\version.txt) updates from the Releases page ----
+    $inst = Join-Path $tmp 'installed'
+    foreach ($d in 'Runtime\bin', 'Runtime\Data', 'Runtime\config', 'Runtime\logs', 'Game') { New-Item -ItemType Directory -Force (Join-Path $inst $d) | Out-Null }
+    '1.0.0' | Set-Content (Join-Path $inst 'Runtime\version.txt'); 'old' | Set-Content (Join-Path $inst 'Runtime\bin\vicecity.exe'); 'oldlauncher' | Set-Content (Join-Path $inst 'ViceCity.exe')
+    'mine' | Set-Content (Join-Path $inst 'Runtime\Data\profiles.json'); 'cfg' | Set-Content (Join-Path $inst 'Runtime\config\vicecity.ini'); 'game' | Set-Content (Join-Path $inst 'Game\file.bin')
+    $new = Join-Path $tmp 'newtree'
+    foreach ($d in 'Runtime\bin', 'Runtime\launcher', 'Runtime\config') { New-Item -ItemType Directory -Force (Join-Path $new $d) | Out-Null }
+    '1.1.0' | Set-Content (Join-Path $new 'Runtime\version.txt'); 'new' | Set-Content (Join-Path $new 'Runtime\bin\vicecity.exe'); 'newlauncher' | Set-Content (Join-Path $new 'ViceCity.exe'); 'x' | Set-Content (Join-Path $new 'Runtime\launcher\added.txt')
+    'shipped-config' | Set-Content (Join-Path $new 'Runtime\config\vicecity.ini')
+    $relDir = Join-Path $tmp 'releases'; New-Item -ItemType Directory -Force $relDir | Out-Null
+    $zip = Join-Path $relDir 'ViceCity-Portable-1.1.0.zip'; Compress-Archive -Path (Join-Path $new '*') -DestinationPath $zip
+    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    ($hash + '  ViceCity-Portable-1.1.0.zip') | Set-Content (Join-Path $relDir 'SHA256SUMS.txt') -Encoding ascii
+    function Uri-Of([string]$p) { ([Uri]$p).AbsoluteUri }
+    $json = @(
+        @{ tag_name = 'v2.0.0'; draft = $true; assets = @() },
+        @{ tag_name = 'v1.1.0'; draft = $false; assets = @(@{ name = 'ViceCity-Portable-1.1.0.zip'; browser_download_url = (Uri-Of $zip) }, @{ name = 'SHA256SUMS.txt'; browser_download_url = (Uri-Of (Join-Path $relDir 'SHA256SUMS.txt')) }) },
+        @{ tag_name = 'v1.0.0'; draft = $false; assets = @() }
+    ) | ConvertTo-Json -Depth 6
+    $jsonFile = Join-Path $relDir 'releases.json'; $json | Set-Content $jsonFile -Encoding UTF8
+    $env:VICECITY_RELEASES_URL = Uri-Of $jsonFile
+    Check 'release mode: a newer release is found (a draft is ignored)' (Get-VcUpdateStatus $inst).State 'Behind'
+    $s = Get-VcUpdateStatus $inst
+    Check 'release mode: it names the versions' "$($s.Latest)|$($s.Current)|$($s.Message -match '1\.1\.0')" '1.1.0|1.0.0|True'
+    '1.1.0' | Set-Content (Join-Path $inst 'Runtime\version.txt')
+    Check 'release mode: the newest version is up to date' (Get-VcUpdateStatus $inst).State 'UpToDate'
+    '1.0.0' | Set-Content (Join-Path $inst 'Runtime\version.txt')
+    Check 'a version tag is read with or without the v' "$(ConvertTo-VcVersion 'v1.2')|$(ConvertTo-VcVersion '2026.12.13')|$(ConvertTo-VcVersion 'nonsense')" '1.2|2026.12.13|'
+    $u = Install-VcReleaseUpdate $inst -NoApply
+    Check 'release mode: the zip is downloaded, checked and unpacked' "$($u.Ok)|$(Test-Path (Join-Path $u.Stage 'Runtime\bin\vicecity.exe'))" 'True|True'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'launcher\update-apply.ps1') -Stage $u.Stage -Target $inst -NoRelaunch -Cleanup $u.Tmp | Out-Null
+    Check 'applied: the new program and launcher are in place' "$((Get-Content (Join-Path $inst 'Runtime\bin\vicecity.exe')))|$((Get-Content (Join-Path $inst 'ViceCity.exe')))|$(Test-Path (Join-Path $inst 'Runtime\launcher\added.txt'))" 'new|newlauncher|True'
+    Check 'applied: version.txt is the new version' ((Get-Content (Join-Path $inst 'Runtime\version.txt')) | Select-Object -First 1) '1.1.0'
+    Check 'applied: profiles, the settings file and the game stay untouched' "$((Get-Content (Join-Path $inst 'Runtime\Data\profiles.json')))|$((Get-Content (Join-Path $inst 'Runtime\config\vicecity.ini')))|$((Get-Content (Join-Path $inst 'Game\file.bin')))" 'mine|cfg|game'
+    Check 'applied: the staging folder was cleaned up' (Test-Path $u.Tmp) $false
+    Check 'applied: update.log says so' ((Get-Content (Join-Path $inst 'Runtime\logs\update.log') -Raw) -match 'update copied') $true
+    '1.0.0' | Set-Content (Join-Path $inst 'Runtime\version.txt'); 'old' | Set-Content (Join-Path $inst 'Runtime\bin\vicecity.exe')
+    ('0' * 64 + '  ViceCity-Portable-1.1.0.zip') | Set-Content (Join-Path $relDir 'SHA256SUMS.txt') -Encoding ascii
+    $bad = Install-VcReleaseUpdate $inst -NoApply
+    Check 'a download that does not match its checksum is refused and nothing changes' "$($bad.Ok)|$($bad.Message -match 'checksum')|$((Get-Content (Join-Path $inst 'Runtime\bin\vicecity.exe')))" 'False|True|old'
+    $env:VICECITY_RELEASES_URL = Uri-Of (Join-Path $relDir 'missing.json')
+    Check 'release mode: an unreachable list is Offline, not a crash' (Get-VcUpdateStatus $inst).State 'Offline'
+    Remove-Item Env:VICECITY_RELEASES_URL
 } finally {
     if ($had) { $bak | Set-Content $ini -Encoding UTF8 } elseif (Test-Path $ini) { Remove-Item $ini }
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue

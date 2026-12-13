@@ -113,6 +113,8 @@ Copy-Tree (Join-Path $program 'launcher') (Join-Path $rt 'launcher')
 Copy-Tree (Join-Path $program 'presets') (Join-Path $rt 'presets')
 # (developer-only tool folders stay home: build output, work files, the shader test harness)
 Copy-Tree (Join-Path $program 'tools') (Join-Path $rt 'tools') @('work', 'target', 'psoharness')
+# the version of this copy: the launcher's update button compares it with the newest release (vc-update.ps1, release mode)
+[IO.File]::WriteAllText((Join-Path $rt 'version.txt'), $Version + "`n", (New-Object Text.UTF8Encoding($false)))
 $inst = Join-Path $program 'installers'
 if (Test-Path $inst) { Copy-Tree $inst (Join-Path $rt 'installers') @('Setup.cs') }
 # the folders that must exist (the list is kept in the repository; the AI and developer folders are not part of a user's copy)
@@ -152,6 +154,8 @@ Step 'Linux and Mac packages (experimental, untested on real PCs)'
 $pk = Join-Path $Out "pkg-$Version"
 if (Test-Path $pk) { Remove-Item $pk -Recurse -Force }
 $linuxExe = $null; $macExe = $null
+# the version of this copy: the launcher's update button compares it with the newest release (vc-update.ps1, release mode)
+[IO.File]::WriteAllText((Join-Path $rt 'version.txt'), $Version + "`n", (New-Object Text.UTF8Encoding($false)))
 $inst = Join-Path $program 'installers'
 $linuxTxt = "ViceCity for Linux - EXPERIMENTAL, NOT TESTED on a real Linux PC yet.`nIt runs the Windows program through Wine or Proton (vkd3d-proton). Needs: unzip, Wine 9+ or umu-run (Proton-GE), a Vulkan driver with ray queries and mesh shaders, and YOUR OWN copy of the game.`n`n  1. Put this whole folder anywhere (use a path with plain ASCII letters).`n  2. bash install.sh        (it checks your PC and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.sh`n`nVerify the download with SHA256SUMS.txt on the Releases page. Licence: GPL-3.0-or-later.`n"
 $macTxt = "ViceCity for Mac - EXPERIMENTAL, NOT TESTED on a real Mac yet. Apple silicon only.`nIt runs the Windows program through Apple's Game Porting Toolkit or CrossOver. Needs Rosetta, one of those two, and YOUR OWN copy of the game.`n`n  1. Unzip this package anywhere.`n  2. In Terminal, in that folder: bash install.command   (it checks your Mac and tells you what is missing, then unpacks into ~/ViceCity)`n  3. Copy your game into ~/ViceCity/Game, then run ~/ViceCity/vicecity.command`n`nVerify the download with SHA256SUMS.txt on the Releases page. Licence: GPL-3.0-or-later.`n"
