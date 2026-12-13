@@ -185,22 +185,28 @@ impl Recorder {
         let (times, name, _, _) = super::perf::generation();
         let framegen = if times > 1 {
             format!("{name} x{times}")
+        } else if crate::dlssfg::asked() > 0 {
+            // Asked for but not running: say why (the settings screen's own words), cut to the panel's width.
+            let why = crate::dlssfg::status();
+            let why: String = why.chars().take(46).collect();
+            format!("asked, not running: {why}")
         } else {
             "off".to_owned()
         };
         let busy = f64::from(super::perf::gpu_busy().unwrap_or(0.0));
+        let known = super::perf::gpu_busy().is_some();
         let limit = if waiting > 0 {
             "SHADERS"
-        } else if busy > 90.0 {
+        } else if known && busy > 90.0 {
             "GPU"
         } else if card.is_some_and(|(u, b)| b > 0 && u as f64 / b as f64 > 0.95) {
             "VRAM"
         } else if streaming.is_some_and(|(u, b)| b > 0 && u as f64 / b as f64 > 0.95) {
             "STRM"
-        } else if busy < 50.0 && super::perf::gpu_busy().is_some() {
+        } else if known {
             "CPU"
         } else {
-            "GPU"
+            "?"
         };
         Full {
             graph: self.recent.iter().copied().collect(),
@@ -212,7 +218,14 @@ impl Recorder {
             pipelines: [made + loaded, making, waiting.saturating_sub(making)],
             upscaler,
             framegen,
-            limit: limit.to_owned(),
+            limit: format!(
+                "{limit} {}",
+                if known {
+                    format!("{busy:.0}")
+                } else {
+                    "-".to_owned()
+                }
+            ),
         }
     }
 

@@ -368,3 +368,6 @@ Controls tab + installer (13 Dec, user): D-pad right added back (patch note: "D-
 
 ## 2026-12-13 04:49
 Updater fix (13 Dec, user report): updating from a release failed because the updater took the LAUNCHER for the running game (Get-Process vicecity matches ViceCity.exe too; names ignore case). New Get-VcGameProcess (only vicecity/-x/-diag from a bin folder) used by Install-VcReleaseUpdate; update-apply.ps1 stops only the game the same way (the launcher closes itself, then the files are copied and it opens again). test-update: two new checks (launcher process not the game; game found), 0 failures.
+
+## 2026-12-13 05:11
+Tester report (13 Dec): (a) FG not working with upscaler off/native: FG needs the upscaler dispatch; fixed (with_frame_generation: DLSS/FSR at native when FG is asked; hooked at start if FG env on; overlay line says why FG is off; overlay slowest-part line now shows the card busy % and no longer defaults to "the card"). Real run here: upscaler off + FSR 2x: log shows FSR frame generation at the start. (b) High preset stream_budget 6224 (hard ~6 GB cap from the author card) -> default. Unit test for the FG/upscaler rule; workspace tests pass. Open: high-speed driving crashes (needs the tester play.log), general slowness (vodka pipeline comparison next).

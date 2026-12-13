@@ -156,15 +156,21 @@ pub(super) fn pill(s: &Snapshot) -> Canvas {
     cut(c, wpx, (56.0 * kk).ceil() as u32 + 2)
 }
 
-/// The slowest part, as the sentence the panel ends on.
-fn slowest(limit: &str) -> &'static str {
-    match limit {
-        "SHADERS" => "Slowest part now: shaders being made (a stutter that goes away).",
-        "VRAM" => "Slowest part now: the card's memory (it is full).",
-        "STRM" => "Slowest part now: the streaming budget (textures wait for room).",
-        "FREEH" => "Slowest part now: free room in the card's heaps.",
-        "CPU" => "Slowest part now: the processor (the card waits for it).",
-        _ => "Slowest part now: the card (frame is pixel-bound).",
+/// The slowest part, as the sentence the panel ends on (`limit`: the word, then the card's busy percent or "-").
+fn slowest(limit: &str) -> String {
+    let (word, busy) = limit.split_once(' ').unwrap_or((limit, "-"));
+    let card = if busy == "-" {
+        String::new()
+    } else {
+        format!(" (card {busy}% busy)")
+    };
+    match word {
+        "SHADERS" => "Slowest part now: shaders being made (a stutter that goes away).".to_owned(),
+        "VRAM" => "Slowest part now: the card's memory (it is full).".to_owned(),
+        "STRM" => "Slowest part now: the streaming budget (textures wait for room).".to_owned(),
+        "GPU" => format!("Slowest part now: the card{card}."),
+        "CPU" => format!("Slowest part now: the game's own thread, the card has room{card}."),
+        _ => "Slowest part now: not measured yet.".to_owned(),
     }
 }
 
@@ -371,6 +377,6 @@ pub(super) fn panel(s: &Snapshot) -> Canvas {
     );
     line(&mut c, 436.0, "Upscaler", &f.upscaler);
     line(&mut c, 466.0, "Frame generation", &f.framegen);
-    put(&mut c, 22.0, 497.0, 13.0, 400, ORANGE, slowest(&f.limit));
+    put(&mut c, 22.0, 497.0, 13.0, 400, ORANGE, &slowest(&f.limit));
     c
 }

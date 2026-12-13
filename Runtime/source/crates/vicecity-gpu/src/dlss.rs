@@ -59,7 +59,11 @@ use crate::object::This;
 /// `VICECITY_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| wanted_for(std::env::var("VICECITY_UPSCALER").ok().as_deref()))
+    // (Frame generation asked for at the start keeps the layer hooked even with the upscaler off: [`with_frame_generation`].)
+    *ON.get_or_init(|| {
+        wanted_for(std::env::var("VICECITY_UPSCALER").ok().as_deref())
+            || std::env::var("VICECITY_FRAME_GENERATION").is_ok_and(|v| wanted_for(Some(&v)))
+    })
 }
 
 /// [`wanted`] for the variable's value: every value but `off` or `0`, the
@@ -73,7 +77,35 @@ fn wanted_for(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod wanted_tests {
-    use super::wanted_for;
+    use super::{DLSS, FSR, OWN, wanted_for, with_frame_generation};
+
+    #[test]
+    fn frame_generation_turns_an_off_upscaler_into_native_dlss_or_fsr() {
+        let half = 0.5f32.to_bits();
+        let native = 1.0f32.to_bits();
+        // upscaler off + frame generation: DLSS at native size where it is ready, else FSR, else the title's own
+        assert_eq!(
+            with_frame_generation(OWN, half, true, |_| true),
+            (DLSS, native)
+        );
+        assert_eq!(
+            with_frame_generation(OWN, half, true, |u| u == FSR),
+            (FSR, native)
+        );
+        assert_eq!(
+            with_frame_generation(OWN, half, true, |_| false),
+            (OWN, half)
+        );
+        // nothing changes without frame generation, or with an upscaler chosen
+        assert_eq!(
+            with_frame_generation(OWN, half, false, |_| true),
+            (OWN, half)
+        );
+        assert_eq!(
+            with_frame_generation(FSR, half, true, |_| true),
+            (FSR, half)
+        );
+    }
 
     #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {
@@ -161,8 +193,31 @@ fn asked_upscaler() -> u32 {
     }
 }
 
+/// Frame generation takes its depth and motion vectors from the layer's upscaler dispatch, so it needs the layer to answer. Asked for
+/// while the upscaler is off (the title's own), the layer answers anyway with the best upscaler that is ready (DLSS, else FSR) at the
+/// native render size (1.0: anti-aliasing alone), so "1080p native" with frame generation works. Returns (upscaler, scale bits).
+fn with_frame_generation(
+    upscaler: u32,
+    scale_bits: u32,
+    frame_generation: bool,
+    ready: impl Fn(u32) -> bool,
+) -> (u32, u32) {
+    if upscaler == OWN && frame_generation {
+        if let Some(u) = [DLSS, FSR].into_iter().find(|&u| ready(u)) {
+            return (u, 1.0f32.to_bits());
+        }
+    }
+    (upscaler, scale_bits)
+}
+
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    let (upscaler, scale) = with_frame_generation(
+        asked_upscaler(),
+        ASKED_SCALE.load(Relaxed),
+        crate::dlssfg::asked() > 0,
+        ready,
+    );
+    u64::from(scale) | u64::from(upscaler) << UPSCALER_SHIFT
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
