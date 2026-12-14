@@ -395,3 +395,6 @@ Unification final sweep 13 Dec 15:40: settings.ini of an older program now gets 
 
 ## 2026-12-13 15:53
 PUSH 13 Dec 16:05: main 0ec6ded..98287ae, one squashed commit of the unify branch (352 files). Gates passed: guards, cargo test --workspace, launcher tests. Not published: no release (v1.0.4 waits for the user's yes, and with it the updater-bug warning on the v1.0.0 and v1.0.1 pages). Open after the push: the GTX 1650 hang of the unified runtime (legacy runtime used meanwhile), AMER's own binary on the 1650 untried, auto texture band for 4 GB cards, crowd/traffic effect not yet seen in a busy street, E4 rest (pad rename and new/delete of custom profiles), E7 crash report.
+
+## 2026-12-13 21:34
+PUBLISH 13 Dec 17:30: v1.0.4 released (GitHub tag v1.0.4, assets: Portable, Setup, Linux tar.gz). v1.0.0 and v1.0.1 release pages updated with the updater-bug warning (do not use in-app update; download v1.0.4 installer instead). Mac package to follow from the GitHub Actions runner. The branch unify stays local; main is 98287ae. Open after push: the GTX 1650 hang of the unified runtime (legacy runtime used meanwhile), AMER's own binary on the 1650 untried, auto texture band for 4 GB cards, crowd/traffic effect not yet seen in a busy street, E4 rest (pad rename and new/delete of custom profiles), E7 crash report.
